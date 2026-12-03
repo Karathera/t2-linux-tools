@@ -132,8 +132,9 @@ flowchart TD
 - **They start in automatic.** Only a write to `fanN_target` puts a fan in manual mode,
   and only the curve loop does that.
 - **The curve's floor is the fan's own minimum.** Below `low_temp` the target is
-  `fanN_min`, the same speed the SMC idles at. The driver also rejects values outside
-  `min..max`.
+  `fanN_min` (1250 / 1350 RPM on a MacBookPro16,2). That's faster than the SMC at idle:
+  measured on that Mac, the SMC stops both fans (0 RPM, target 0) when the CPU is
+  cool. The driver also rejects values outside `min..max`.
 - **Every way out hands control back.** The loop's own `EXIT` trap writes `0`, and so
   does systemd's `ExecStopPost`. `ExecStopPost` runs after a normal stop, a crash, a
   `SIGKILL` and a watchdog kill.
@@ -170,11 +171,12 @@ Not run: `add` and `remove` as root, and anything on the real SMC.
 After `sudo ./t2-fan add --mode curve`:
 
 1. Run `./t2-fan status`. `t2-fan.service` should be `enabled, active`, and each fan's
-   `target` should follow the CPU temperature.
+   `target` should follow the CPU temperature, never below the fan's `min`.
 2. Listen, or watch the `now` column. The fans should match the target within a few
    seconds.
-3. Run `sudo systemctl stop t2-fan`. Then run `./t2-fan status` again. Each `target`
-   should read `0`, and the fans should drift back to the SMC's own speed.
+3. Run `sudo systemctl stop t2-fan`. Then run `./t2-fan status` again. The SMC should
+   take over: when the CPU is cool it stops the fans (`now` and `target` 0), and under
+   load it raises `target` itself within a few seconds.
 
 If step 3 doesn't return the fans to normal, run `sudo ./t2-fan remove`. If they still
 don't recover, reboot.
