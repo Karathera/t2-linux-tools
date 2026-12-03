@@ -414,15 +414,23 @@ cmd_remove() {
     info "done; the SMC controls the fans"
 }
 
+# "enabled, active" or "absent". is-enabled exits non-zero for "disabled"
+# too, so its exit code can't tell a missing unit from a disabled one.
+unit_state() {
+    local e a
+    e=$(systemctl is-enabled "$1" 2>/dev/null) || true
+    [[ -z $e || $e == not-found ]] && { echo absent; return; }
+    a=$(systemctl is-active "$1" 2>/dev/null) || true
+    printf '%s, %s\n' "$e" "$a"
+}
+
 cmd_status() {
     local drv dir n v
     drv=$(detect_driver)
     printf 'SMC driver:      %s\n' "$drv"
     printf 'mode (config):   %s\n' "$( [[ -r $CONF ]] && conf_mode || echo "not installed ($CONF missing)")"
-    printf 't2-fan.service:  %s, %s\n' "$(systemctl is-enabled "$UNIT_NAME" 2>/dev/null || echo absent)" \
-        "$(systemctl is-active "$UNIT_NAME" 2>/dev/null || true)"
-    printf 't2fanrd.service: %s, %s\n' "$(systemctl is-enabled t2fanrd.service 2>/dev/null || echo absent)" \
-        "$(systemctl is-active t2fanrd.service 2>/dev/null || true)"
+    printf 't2-fan.service:  %s\n' "$(unit_state "$UNIT_NAME")"
+    printf 't2fanrd.service: %s\n' "$(unit_state t2fanrd.service)"
     if [[ $drv == macsmc ]]; then
         printf 'fan_control:     %s%s\n' "$(cat "$PARAM" 2>/dev/null || echo '?')" \
             "$( (( $(cat /proc/sys/kernel/tainted 2>/dev/null || echo 0) & 64 )) && echo ' (kernel tainted)' || true)"
