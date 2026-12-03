@@ -88,5 +88,10 @@ flowchart LR
 ## Firmware licensing
 
 This repo contains no firmware. `t2-bcm-hook` uses the `apple-bcm-firmware` files already
-on your system. Apple's `*apple,*` firmware has no redistribution license, so don't add
-it to this repo.
+on your system. If they're missing, it can build them from the
+`modules/apple-bcm-firmware` submodule, which is a PKGBUILD, not the firmware itself.
+Apple's `*apple,*` firmware has no redistribution license, so don't add it to this repo.
+
+Clone with `git clone --recurse-submodules` to get the submodule. Before relying on it,
+read [Building from the submodule](docs/t2-bcm-hook.md#building-from-the-submodule): its
+downloads currently return 404, and its fork publishes built packages on every push.

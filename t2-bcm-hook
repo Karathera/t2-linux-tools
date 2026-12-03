@@ -11,6 +11,10 @@
 #   /etc/initcpio/install/apple-bcm-firmware        the build hook
 #   /etc/mkinitcpio.conf.d/90-apple-bcm-firmware.conf   enables the hook
 # /etc/mkinitcpio.conf itself is never edited.
+#
+# If apple-bcm-firmware isn't installed, add builds it from the git
+# submodule modules/apple-bcm-firmware when that's checked out, otherwise
+# installs it from a configured repository (arch-mact2).
 
 set -euo pipefail
 
@@ -20,6 +24,11 @@ readonly CONF_DIR=/etc/mkinitcpio.conf.d
 readonly CONF_FILE=$CONF_DIR/90-$HOOK_NAME.conf
 readonly PKG=apple-bcm-firmware
 readonly MARKER='# managed-by: t2-bcm-hook'
+# Resolved from the script's real location, so the submodule is found when
+# the script is run from another directory or through a symlink.
+SCRIPT_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+readonly SCRIPT_DIR
+readonly FW_SRC_DIR=$SCRIPT_DIR/modules/apple-bcm-firmware
 
 # ------------------------------------------------------------------- output
 # A state is always shown as symbol + word, with colour on top, so the
@@ -249,6 +258,49 @@ APPLE_BCM_MODULES=$modules
 EOF
 }
 
+# An uninitialised submodule is an empty directory, so test for the file.
+fw_src_present() { [[ -f $FW_SRC_DIR/PKGBUILD ]]; }
+
+install_firmware_pkg() {
+    if fw_src_present; then
+        build_firmware_pkg
+    else
+        info "$PKG is not installed; installing it from the configured repositories"
+        pacman -S --needed "$PKG" \
+            || die "could not install $PKG: add the arch-mact2 repository, or run 'git submodule update --init' to build it from $FW_SRC_DIR"
+    fi
+}
+
+build_firmware_pkg() {
+    local user=${SUDO_USER:-} tmp pkgfile
+    # makepkg refuses to run as root, so build as the account that ran sudo.
+    [[ -n $user && $user != root ]] \
+        || die "building $PKG needs a normal user: run this with sudo from your own account, or run 'makepkg -si' in $FW_SRC_DIR yourself"
+    info "$PKG is not installed; building it from $FW_SRC_DIR"
+    warn "its PKGBUILD downloads the firmware from a third-party mirror and skips checksum checks (sha256sums=SKIP)"
+
+    # makedepends from the PKGBUILD, plus git for its git source and
+    # base-devel for makepkg itself; done here so makepkg needn't call sudo.
+    pacman -S --needed --asdeps python tar git base-devel || die "could not install build tools"
+
+    # Build in a scratch copy: makepkg writes src/, pkg/, downloads and the
+    # package next to the PKGBUILD, which would dirty the submodule.
+    tmp=$(sudo -u "$user" mktemp -d -t apple-bcm-firmware.XXXXXX)
+    # shellcheck disable=SC2064  # expand $tmp now, it's local
+    trap "rm -rf -- '$tmp'" EXIT
+    install -o "$user" -m 644 "$FW_SRC_DIR/PKGBUILD" "$tmp/PKGBUILD"
+    # PKGDEST/SRCDEST/BUILDDIR override any locations in the user's makepkg.conf.
+    (cd "$tmp" && sudo -u "$user" -H env PKGDEST="$tmp" SRCDEST="$tmp" BUILDDIR="$tmp" makepkg --noconfirm) \
+        || die "makepkg failed; see the output above"
+
+    pkgfile=$(find "$tmp" -maxdepth 1 -name "$PKG-*.pkg.tar.*" ! -name '*.sig' | sort | tail -1)
+    [[ -n $pkgfile ]] || die "makepkg finished but produced no $PKG package"
+    pacman -U --needed "$pkgfile" || die "could not install $pkgfile"
+    info "installed $(basename "$pkgfile") built from $FW_SRC_DIR"
+    rm -rf -- "$tmp"
+    trap - EXIT
+}
+
 cmd_add() {
     local all=0 modules=0 do_rebuild=1 force=0
     local -a chips=()
@@ -275,11 +327,7 @@ cmd_add() {
         warn "no T2 controller found, continuing because of --force"
     fi
 
-    if ! pacman -Q "$PKG" &>/dev/null; then
-        info "$PKG is not installed; installing it"
-        pacman -S --needed "$PKG" \
-            || die "could not install $PKG — is the arch-mact2 repository in /etc/pacman.conf?"
-    fi
+    pacman -Q "$PKG" &>/dev/null || install_firmware_pkg
 
     if ((all)); then
         chips=()
@@ -341,6 +389,11 @@ cmd_status() {
         printf 'package:         %s\n' "$(paint bad "$PKG not installed")"
     fi
     chips=$(detect_chips | paste -sd' ' -)
+    if fw_src_present; then
+        printf 'firmware source: %s\n' "$(paint ok "submodule PKGBUILD ($FW_SRC_DIR)")"
+    else
+        printf 'firmware source: %s\n' "$(paint warn "submodule not checked out; using repositories (git submodule update --init)")"
+    fi
     printf 'detected chips:  %s\n' "$( [[ -n $chips ]] && echo "$chips" || paint warn none)"
     printf 'hook file:       %s\n' "$(owned "$HOOK_FILE" && paint ok "$HOOK_FILE" || state absent)"
     if owned "$CONF_FILE"; then

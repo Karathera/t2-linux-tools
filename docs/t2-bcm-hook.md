@@ -27,7 +27,7 @@ sudo ./t2-bcm-hook remove    # disable + delete the hook, rebuild initramfs
 | **Wi‑Fi chips** | Every chip in `apple-bcm-firmware`: BCM4355, 4364, 4377, 4378, 4387 |
 | **Bluetooth chips** | BCM4377, 4378, 4387, 4388 (`hci_bcm4377` driver) |
 | **Kernels / presets** | Every mkinitcpio preset, rebuilt together with `mkinitcpio -P` (UKIs built by presets included) |
-| **Package source** | Installs `apple-bcm-firmware` if it's missing (needs the `arch-mact2` repo) |
+| **Package source** | If `apple-bcm-firmware` is missing, builds it from the `modules/apple-bcm-firmware` submodule's PKGBUILD when that's checked out, otherwise installs it from a configured repository (`arch-mact2`). See [Building from the submodule](#building-from-the-submodule) |
 | **Broken `MODULES` entries** | Before rebuilding, checks every `MODULES` entry against every installed kernel and names the config file that lists any missing one. Suggests the new name for known renames (`apple-bce` → `t2bce_core` in kernel 7.3) |
 | **Firmware updates** | Handled automatically: mkinitcpio's own pacman hook rebuilds whenever `usr/lib/firmware/*` changes |
 
@@ -82,8 +82,13 @@ flowchart TD
     T --> T2{"T2 controller<br/>106b:1801 found?"}:::check
     T2 -- "no, without --force" --> E3{{"error: not a T2 Mac"}}:::err
     T2 -- "yes, or --force" --> P[["pacman -Q apple-bcm-firmware"]]:::ext
-    P -- missing --> PI[["pacman -S --needed apple-bcm-firmware"]]:::ext
-    PI -- fails --> E4{{"error: add the arch-mact2 repo"}}:::err
+    P -- missing --> SM{"submodule PKGBUILD<br/>checked out?"}:::check
+    SM -- "yes" --> MP[["makepkg as SUDO_USER<br/>in a temp copy"]]:::ext
+    MP -- fails --> E6{{"error: makepkg failed"}}:::err
+    MP -- ok --> PU[["pacman -U built package"]]:::ext
+    PU --> C
+    SM -- "no" --> PI[["pacman -S --needed apple-bcm-firmware"]]:::ext
+    PI -- fails --> E4{{"error: add the arch-mact2 repo<br/>or init the submodule"}}:::err
     P -- installed --> C{"--all or --chip given?"}:::check
     PI -- ok --> C
     C -- no --> D["detect_chips()"]:::fn
@@ -226,6 +231,47 @@ warning: mkinitcpio will report an error for those kernels; t2-bcm-hook did not 
 ```
 
 Run `./t2-bcm-hook status` at any time to see the same check without changing anything.
+
+## Building from the submodule
+
+`modules/apple-bcm-firmware` is a git submodule
+([Karathera/apple-bcm-firmware](https://github.com/Karathera/apple-bcm-firmware), branch
+`senpai`). It holds a PKGBUILD, not firmware. When `apple-bcm-firmware` isn't installed and
+the submodule is checked out, `add`:
+
+1. installs the build tools with pacman (`python`, `tar`, `git`, `base-devel`),
+2. copies the PKGBUILD to a temporary folder, so the submodule stays clean,
+3. runs `makepkg` there as the user who ran `sudo` (`makepkg` refuses to run as root),
+4. installs the result with `pacman -U`, then deletes the temporary folder.
+
+`status` shows which source applies (`firmware source:`).
+
+> [!WARNING]
+> **The PKGBUILD can't build right now.** As of 2026-12-03, both of its firmware downloads
+> (`mirror.funami.tech/arch-mact2/firmware/bluetooth.tar.gz` and `wifi.tar.gz`) return
+> HTTP 404. `add` stops with "makepkg failed" until the PKGBUILD points at working
+> sources.
+>
+> **It doesn't verify what it downloads.** The tarballs use `sha256sums=SKIP`, and the
+> `asahi-installer` git source is a third-party fork that isn't pinned to a commit. The
+> build runs Python from that fork.
+
+> [!CAUTION]
+> The fork's GitHub Actions workflow builds the package on every push and publishes it
+> as a **public release**. Pushing commits to the fork would redistribute Apple's
+> firmware. Disable Actions on the fork, or remove the workflow, before pushing to it.
+
+Clone with the submodule:
+
+```bash
+git clone --recurse-submodules https://github.com/Karathera/t2-linux-tools
+```
+
+For an existing clone:
+
+```bash
+git submodule update --init
+```
 
 ## Uninstalling
 

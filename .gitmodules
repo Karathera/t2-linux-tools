@@ -1,0 +1,4 @@
+[submodule "modules/apple-bcm-firmware"]
+	path = modules/apple-bcm-firmware
+	url = https://github.com/Karathera/apple-bcm-firmware
+	branch = senpai
