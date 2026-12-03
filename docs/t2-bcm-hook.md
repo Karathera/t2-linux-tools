@@ -40,7 +40,7 @@ sudo ./t2-bcm-hook remove    # disable + delete the hook, rebuild initramfs
 | `add` | `--chip N` | Includes firmware for chip `N` (e.g. `4364`). Can be repeated |
 | `add` | `--all` | Includes firmware for every chip |
 | `add` | `--with-modules` | Also puts the Wi‑Fi driver (`brcmfmac`, `brcmfmac_wcc`) in the initramfs. Adds the Bluetooth driver `hci_bcm4377` only when a selected chip uses it (4377, 4378, 4387, 4388, or `--all`), because it also pulls in firmware for every one of those chips |
-| `add` | `--force` | Continues even when no T2 controller is found. With `--source recovery`, also replaces an installed package that has firmware files for your chip the new one lacks |
+| `add` | `--force` | Continues even when no T2 controller is found. With `--source recovery`, also replaces an installed package that has files your Mac's Wi‑Fi loads and the new one lacks |
 | `add` | `--source auto` | Default. Installs the package only if it's missing, from the submodule or else a repository |
 | `add` | `--source recovery` | Gets the firmware from a macOS Recovery image on Apple's servers and installs it as a local package, even if one is installed. Needs internet and about 1 GiB free in `/var/tmp` |
 | `add` | `--source submodule` / `repo` | Builds the submodule's PKGBUILD, or runs `pacman -S`, even if the package is installed |
@@ -272,7 +272,7 @@ flowchart TD
     X --> RN[["vendor/t2linux/rename_firmware.py<br/>→ firmware.tar"]]:::ext
     RN --> CH{"Wi-Fi firmware for<br/>each of your chips?"}:::check
     CH -- no --> E3{{"error: try another --macos"}}:::err
-    CH -- yes --> DR{"would replacing the installed<br/>package drop files for your chip?"}:::check
+    CH -- yes --> DR{"would replacing the installed package<br/>drop files this Mac's Wi-Fi loads?"}:::check
     DR -- "yes, without --force" --> E4{{"error: lists the files,<br/>keeps the installed package"}}:::err
     DR -- "no, or --force" --> PB["recovery_pkgbuild()"]:::fn
     PB -. "writes" .-> PKB[("PKGBUILD<br/>pkgver = macOS version")]:::file
@@ -303,18 +303,46 @@ database marks where it came from: `status` shows it as `package from:`.
 > [!WARNING]
 > **A Recovery image may have fewer files than the package you have now.** On
 > 2026-12-03, the Sonoma Recovery image (macOS 14.6.1) had 68 BCM4364 files. The
-> `arch-mact2` package 14.0-1 had 108. Missing were the `kahana` and `sid` boards and
-> older revisions of the `maui`, `kauai` and `ekans` settings files. Whether your Mac
-> needs any of them depends on its board. Not checked yet: run
-> `sudo dmesg | grep brcmfmac` to see which files your Wi‑Fi loads.
->
-> So when a package is already installed, `--source recovery` compares the two first.
-> If the new one lacks files for your chip, it lists them and stops without changing
-> anything. `--force` replaces the package anyway. Or try another `--macos`.
+> `arch-mact2` package 14.0-1 had 108. Missing were the `sid` board's `b3` files,
+> the `kahana` and `sid` boards' `b2` files, and older revisions of some `b2` settings
+> files. Whether that matters depends on your Mac's board.
+
+**Which files your Mac needs.** `brcmfmac` loads only files starting with one prefix,
+for example `brcmfmac4364b3-pcie.apple,trinidad` on a MacBookPro16,2:
+
+- **Chip and stepping** (`4364b3`): from the kernel log line
+  `brcmf_fw_alloc_request: using brcm/brcmfmac4364b3-pcie`.
+- **Board** (`trinidad`): from the Wi‑Fi device's ACPI property `module-instance`,
+  the same place the driver reads it (`brcmf_acpi_probe()` in the kernel).
+
+`sudo ./t2-bcm-hook status` shows the prefix as `Wi-Fi loads:`. To check by hand:
+
+```bash
+sudo dmesg | grep 'using brcm/'
+```
+
+```bash
+sudo strings /sys/firmware/acpi/tables/DSDT | grep -A1 module-instance
+```
+
+When a package is already installed, `--source recovery` compares the two packages
+first, but only the files with that prefix. If the new one lacks any of them, it lists
+them and stops without changing anything. `--force` replaces the package anyway, or
+try another `--macos`. If the image has no files for your board at all, it stops even
+with `--force`. When it can't read the prefix (no root, the boot log no longer has the
+line, or ACPI lists more than one board), or `--chip` names other chips, it falls back
+to comparing every file for the chips, which is stricter.
+
+On the MacBookPro16,2 this was built on (board `trinidad`, BCM4364 `b3`), the Sonoma
+image has all five `trinidad` files, so no `--force` is needed. The image's `b3`
+firmware may be a newer build than the one in `arch-mact2`'s package: not compared.
 
 What was tested: the Sonoma image was downloaded, verified, extracted, renamed and
 built into a package by the real `makepkg`, as a normal user. The two `pacman` steps
-were stubbed: nothing was installed, and nothing ran as root. Monterey and Ventura
+were stubbed: nothing was installed, and nothing ran as root. The board-based check was
+tested with stubbed kernel log and ACPI output: board known, one file missing, every
+board file missing, board unknown, two boards, `--all`, `--chip` for other chips, and
+`--force`. Monterey and Ventura
 weren't tried. The package isn't redistributable: it contains Apple's firmware.
 
 ## Building from the submodule
