@@ -1,0 +1,455 @@
+#!/usr/bin/env bash
+# t2-fan — decide who controls the fans on a T2 Mac, every boot, from the SMC
+# driver the kernel actually bound (not from the kernel version):
+#   macsmc   (linux-cachyos 7.3+)  : the SMC's own curve, or this script's curve
+#   applesmc (older kernels)       : the SMC's own curve, or t2fanrd's curve
+#
+#   t2-fan add    [--mode smc|curve] [--force]   install / change mode
+#   t2-fan remove                                 undo everything add did
+#   t2-fan status                                 read-only report
+#
+# Fans always start in, and fall back to, the SMC's automatic control. The
+# curve only overrides it while its service is alive; on any exit, crash,
+# kill or hang, systemd runs "t2-fan restore-auto".
+#
+# managed-by: t2-fan
+
+set -euo pipefail
+
+readonly MARKER='# managed-by: t2-fan'
+readonly BIN=/usr/local/bin/t2-fan
+readonly UNIT_NAME=t2-fan.service
+readonly UNIT_FILE=/etc/systemd/system/$UNIT_NAME
+readonly MODPROBE_FILE=/etc/modprobe.d/t2-fan.conf
+readonly STATE_DIR=/var/lib/t2-fan
+readonly T2FANRD_BIN=/usr/bin/t2fanrd
+
+# Test hooks: let a throwaway run point at a fake /sys and fake configs.
+# sudo and systemd both start with a clean environment, so these only apply
+# when set deliberately.
+SYS=${T2FAN_SYS:-/sys}
+CONF=${T2FAN_CONF:-/etc/t2-fan.conf}
+CURVE_CONF=${T2FAN_CURVE_CONF:-/etc/t2fand.conf}
+PARAM=$SYS/module/macsmc_hwmon/parameters/fan_control
+
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+info() { printf ':: %s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+
+usage() {
+    sed -n '2,/^$/{s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]}" | sed '/^managed-by/d'
+    exit "${1:-0}"
+}
+
+# A fake /sys (T2FAN_SYS) means a throwaway test that only touches fake files.
+need_root() { [[ $EUID -eq 0 || -n ${T2FAN_SYS:-} ]] || die "run as root (sudo t2-fan $1)"; }
+
+is_t2() {
+    local d
+    for d in "$SYS"/bus/pci/devices/*; do
+        [[ $(<"$d/vendor") == 0x106b && $(<"$d/device") == 0x1801 ]] && return 0
+    done 2>/dev/null
+    return 1
+}
+
+owned() { [[ -f $1 ]] && grep -qxF "$MARKER" "$1"; }
+
+# Write $2 to $1 atomically; refuse to replace a file this script didn't create.
+write_owned() {
+    local dest=$1 content=$2 mode=${3:-644} tmp
+    if [[ -e $dest ]] && ! owned "$dest"; then
+        die "$dest exists and was not created by t2-fan; refusing to overwrite"
+    fi
+    tmp=$(mktemp "${dest}.XXXXXX")
+    printf '%s\n' "$content" >"$tmp"
+    chmod "$mode" "$tmp"
+    mv -f "$tmp" "$dest"
+}
+
+remove_owned() {
+    if [[ ! -e $1 ]]; then
+        return 0
+    elif owned "$1"; then
+        rm -f -- "$1"; info "removed $1"
+    else
+        warn "$1 was not created by t2-fan; leaving it alone"
+    fi
+}
+
+# ---------------------------------------------------------------- detection
+
+# The hwmon directory of the macsmc driver, if it bound the SMC this boot.
+macsmc_dir() {
+    local h
+    for h in "$SYS"/class/hwmon/hwmon*; do
+        [[ -r $h/name && $(<"$h/name") == macsmc_hwmon && -e $h/fan1_input ]] \
+            && { printf '%s\n' "$h"; return 0; }
+    done
+    return 1
+}
+
+# The directory holding applesmc's fanN_manual files, if applesmc bound it.
+# applesmc puts its attributes on the parent device, not in the hwmon dir.
+applesmc_dir() {
+    local h
+    for h in "$SYS"/class/hwmon/hwmon*; do
+        [[ -e $h/device/fan1_manual ]] && { readlink -f "$h/device"; return 0; }
+    done
+    return 1
+}
+
+detect_driver() {
+    if macsmc_dir >/dev/null; then echo macsmc
+    elif applesmc_dir >/dev/null; then echo applesmc
+    else echo none
+    fi
+}
+
+fan_numbers() {  # $1 = dir with fanN_input files; prints N per line
+    local f
+    for f in "$1"/fan*_input; do
+        [[ -e $f ]] || continue
+        f=${f##*/fan}; printf '%s\n' "${f%_input}"
+    done | sort -n
+}
+
+# CPU package temperature in millidegrees C.
+cpu_temp() {
+    local h l
+    for h in "$SYS"/class/hwmon/hwmon*; do
+        [[ -r $h/name && $(<"$h/name") == coretemp ]] || continue
+        for l in "$h"/temp*_label; do
+            [[ $(<"$l") == 'Package id 0' ]] && { cat "${l%_label}_input"; return; }
+        done
+        cat "$h/temp1_input"; return
+    done
+    return 1
+}
+
+# ------------------------------------------------------------------- config
+
+conf_get() {  # $1 = key, $2 = default; reads KEY=value without executing the file
+    local v
+    v=$(sed -n "s/^[[:space:]]*$1=\([^#[:space:]]*\).*/\1/p" "$CONF" 2>/dev/null | tail -1)
+    printf '%s\n' "${v:-$2}"
+}
+
+conf_mode() {
+    local m; m=$(conf_get MODE smc)
+    [[ $m == smc || $m == curve ]] || { warn "MODE=$m in $CONF is not smc or curve; using smc"; m=smc; }
+    printf '%s\n' "$m"
+}
+
+conf_interval() {
+    local i; i=$(conf_get INTERVAL 2)
+    [[ $i =~ ^([1-9]|10)$ ]] || { warn "INTERVAL=$i in $CONF is not 1-10; using 2"; i=2; }
+    printf '%s\n' "$i"
+}
+
+conf_body() {
+    local mode=$1 interval=$2
+    cat <<EOF
+$MARKER
+# Who controls the fans. Change it with:  sudo t2-fan add --mode smc|curve
+#   smc   = Apple's SMC runs its own built-in fan curve (nothing else runs)
+#   curve = follow the per-fan curve in /etc/t2fand.conf: this script's
+#           service on macsmc kernels (7.3+), t2fanrd on applesmc kernels
+MODE=$mode
+
+# Seconds between fan updates in curve mode (1-10).
+INTERVAL=$interval
+EOF
+}
+
+# Prints "low high shape full" for fan $1 from t2fanrd's config, so both
+# drivers follow the same curve. Same defaults as t2fanrd if it's missing.
+curve_settings() {
+    local n=$1 out low high shape full
+    out=$( [[ -r $CURVE_CONF ]] && awk -v sec="[Fan$n]" '
+        /^[[:space:]]*\[/ { gsub(/[[:space:]]/, ""); insec = ($0 == sec); next }
+        insec && /=/ {
+            k = $0; sub(/=.*/, "", k); gsub(/[[:space:]]/, "", k)
+            v = $0; sub(/^[^=]*=/, "", v); gsub(/[[:space:]]/, "", v)
+            val[k] = v
+        }
+        END { print val["low_temp"], val["high_temp"], val["speed_curve"], val["always_full_speed"] }
+    ' "$CURVE_CONF" ) || true
+    read -r low high shape full <<<"$out"
+    [[ ${low:-} =~ ^[0-9]+$ ]] || low=55
+    [[ ${high:-} =~ ^[0-9]+$ ]] || high=75
+    (( high > low )) || { warn "fan $n: high_temp must exceed low_temp; using 55/75"; low=55; high=75; }
+    [[ ${shape:-} =~ ^(linear|exponential|logarithmic)$ ]] || shape=linear
+    [[ ${full:-} == true ]] || full=false
+    printf '%s %s %s %s\n' "$low" "$high" "$shape" "$full"
+}
+
+# Fan speed for temperature $1 (m°C). Never below the fan's minimum, so a
+# wrong curve can only make the fans louder than idle, not slower.
+curve_speed() {
+    local t=$1 low=$2 high=$3 shape=$4 full=$5 min=$6 max=$7
+    awk -v t="$t" -v lo="$low" -v hi="$high" -v sh="$shape" -v full="$full" \
+        -v mn="$min" -v mx="$max" 'BEGIN {
+        if (full == "true") { print int(mx); exit }
+        r = (t / 1000 - lo) / (hi - lo)
+        if (r < 0) r = 0; if (r > 1) r = 1
+        if (sh == "exponential") r = r * r          # quiet longer, ramps late
+        else if (sh == "logarithmic") r = sqrt(r)   # ramps early
+        s = int(mn + r * (mx - mn) + 0.5)
+        if (s < mn) s = mn; if (s > mx) s = mx
+        print s
+    }'
+}
+
+# ------------------------------------------------------------- fan control
+
+param_on() { [[ -r $PARAM && $(<"$PARAM") == [Yy1]* ]]; }
+
+# Hand every fan back to the SMC. Safe to run at any time, in any mode.
+restore_auto() {
+    local dir n rc=0
+    case $(detect_driver) in
+        macsmc)
+            dir=$(macsmc_dir)
+            # With fan_control off the driver refuses every write, which
+            # also means no fan can have been put in manual mode.
+            param_on || return 0
+            for n in $(fan_numbers "$dir"); do
+                # Writing 0 (below the fan's minimum) leaves manual mode.
+                echo 0 >"$dir/fan${n}_target" 2>/dev/null \
+                    || { warn "fan $n: could not hand back to the SMC"; rc=1; }
+            done ;;
+        applesmc)
+            dir=$(applesmc_dir)
+            for n in $(fan_numbers "$dir"); do
+                [[ -e $dir/fan${n}_manual ]] || continue
+                echo 0 >"$dir/fan${n}_manual" 2>/dev/null \
+                    || { warn "fan $n: could not hand back to the SMC"; rc=1; }
+            done ;;
+    esac
+    return "$rc"
+}
+
+notify() { [[ -n ${NOTIFY_SOCKET:-} ]] && systemd-notify "$@" 2>/dev/null || true; }
+
+# Wait for the SMC driver: the service can start before udev has loaded it.
+wait_for_driver() {
+    local i drv
+    for ((i = 0; i < 30; i++)); do
+        drv=$(detect_driver)
+        [[ $drv != none ]] && { printf '%s\n' "$drv"; return 0; }
+        sleep 1
+    done
+    echo none
+}
+
+curve_loop() {
+    local dir=$1 interval=$2 t n target
+    local -a fans
+    local -A min max low high shape full
+
+    mapfile -t fans < <(fan_numbers "$dir")
+    ((${#fans[@]})) || { warn "no fans found in $dir"; return 1; }
+    for n in "${fans[@]}"; do
+        min[$n]=$(<"$dir/fan${n}_min"); max[$n]=$(<"$dir/fan${n}_max")
+        min[$n]=${min[$n]%.*}; max[$n]=${max[$n]%.*}
+        read -r low[$n] high[$n] shape[$n] full[$n] < <(curve_settings "$n")
+        info "fan $n: ${low[$n]}-${high[$n]} °C ${shape[$n]}, ${min[$n]}-${max[$n]} RPM"
+    done
+
+    # Any way out of this function hands the fans back, before systemd's
+    # ExecStopPost does it again.
+    trap 'restore_auto; exit' EXIT
+    trap 'exit 0' TERM INT
+
+    # Missed pings (a hung loop) get the service killed, which also restores.
+    notify "WATCHDOG_USEC=$(( interval * 5 * 1000000 ))"
+    while :; do
+        t=$(cpu_temp) && [[ $t =~ ^[0-9]+$ ]] || { warn "cannot read CPU temperature"; return 1; }
+        for n in "${fans[@]}"; do
+            target=$(curve_speed "$t" "${low[$n]}" "${high[$n]}" "${shape[$n]}" "${full[$n]}" "${min[$n]}" "${max[$n]}")
+            # Rewritten every pass, so manual mode is re-asserted after a
+            # resume or anything else that reset the SMC.
+            echo "$target" >"$dir/fan${n}_target" \
+                || { warn "fan $n: write of $target RPM refused"; return 1; }
+        done
+        notify WATCHDOG=1
+        sleep "$interval"
+    done
+}
+
+# ------------------------------------------------------------- subcommands
+
+cmd_run() {  # the service's main process
+    need_root run
+    local mode interval drv dir
+    mode=$(conf_mode); interval=$(conf_interval)
+    notify --ready
+    drv=$(wait_for_driver)
+    info "SMC driver: $drv, mode: $mode"
+
+    if [[ $mode == smc || $drv == none ]]; then
+        restore_auto || true
+        [[ $drv == none ]] && warn "no SMC fan driver found; the SMC keeps control"
+        info "the SMC controls the fans"
+        exit 0
+    fi
+
+    if [[ $drv == applesmc ]]; then
+        [[ -x $T2FANRD_BIN ]] || { warn "$T2FANRD_BIN not installed; the SMC keeps control"; exit 0; }
+        notify "WATCHDOG_USEC=0"   # t2fanrd doesn't ping a watchdog
+        info "handing over to t2fanrd"
+        exec "$T2FANRD_BIN"
+    fi
+
+    dir=$(macsmc_dir)
+    if ! param_on; then
+        # Normally set at boot by $MODPROBE_FILE; this covers the first run.
+        echo Y >"$PARAM" 2>/dev/null || { warn "cannot enable macsmc_hwmon fan_control"; exit 1; }
+        info "enabled macsmc_hwmon fan_control (taints the kernel)"
+    fi
+    curve_loop "$dir" "$interval"
+}
+
+cmd_restore_auto() {  # systemd's ExecStopPost
+    need_root restore-auto
+    if restore_auto; then info "fans handed back to the SMC"; else exit 1; fi
+}
+
+unit_body() {
+    cat <<EOF
+$MARKER
+[Unit]
+Description=T2 Mac fan control (SMC or custom curve), managed by t2-fan
+After=systemd-modules-load.service systemd-udev-trigger.service
+Conflicts=t2fanrd.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=all
+ExecStart=$BIN run
+# Runs after every stop, crash, kill or watchdog timeout.
+ExecStopPost=$BIN restore-auto
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+cmd_add() {
+    local mode='' force=0 interval
+    while (($#)); do
+        case $1 in
+            --mode) [[ ${2:-} == smc || ${2:-} == curve ]] || die "--mode needs smc or curve"
+                    mode=$2; shift ;;
+            --force) force=1 ;;
+            -h|--help) usage ;;
+            *) die "unknown option for add: $1" ;;
+        esac
+        shift
+    done
+    need_root add
+    command -v systemctl >/dev/null || die "systemd is required"
+    is_t2 || ((force)) || die "no Apple T2 controller (106b:1801) found; use --force to continue anyway"
+
+    [[ -n $mode ]] || mode=$(conf_mode)
+    interval=$(conf_interval)
+
+    write_owned "$BIN" "$(cat "${BASH_SOURCE[0]}")" 755
+    info "installed $BIN"
+    write_owned "$CONF" "$(conf_body "$mode" "$interval")"
+    info "wrote $CONF (MODE=$mode)"
+    if [[ $mode == curve ]]; then
+        write_owned "$MODPROBE_FILE" "$(printf '%s\n%s\n%s' "$MARKER" \
+            '# Lets t2-fan set fan speeds on macsmc kernels. Taints the kernel.' \
+            'options macsmc_hwmon fan_control=1')"
+        info "wrote $MODPROBE_FILE (fan_control=1 at boot)"
+    else
+        remove_owned "$MODPROBE_FILE"
+    fi
+    write_owned "$UNIT_FILE" "$(unit_body)"
+    info "wrote $UNIT_FILE"
+
+    # Remember t2fanrd's state once, so remove can put it back.
+    install -d -m 755 "$STATE_DIR"
+    if [[ ! -e $STATE_DIR/t2fanrd-enabled ]]; then
+        systemctl is-enabled t2fanrd.service 2>/dev/null >"$STATE_DIR/t2fanrd-enabled" || true
+    fi
+    if systemctl is-enabled -q t2fanrd.service 2>/dev/null; then
+        systemctl disable --now -q t2fanrd.service
+        info "disabled t2fanrd.service (t2-fan starts t2fanrd itself where it works)"
+    fi
+
+    systemctl daemon-reload
+    systemctl enable -q "$UNIT_NAME"
+    # restart = stop (fans back to the SMC) then start in the new mode
+    systemctl restart "$UNIT_NAME"
+    info "enabled and restarted $UNIT_NAME"
+    printf '\n'; cmd_status
+}
+
+cmd_remove() {
+    need_root remove
+    local prev=''
+    if owned "$UNIT_FILE"; then
+        systemctl disable --now -q "$UNIT_NAME" || true   # its ExecStopPost hands fans back
+        info "stopped and disabled $UNIT_NAME"
+    fi
+    remove_owned "$UNIT_FILE"
+    remove_owned "$MODPROBE_FILE"
+    remove_owned "$CONF"
+    systemctl daemon-reload
+
+    [[ -r $STATE_DIR/t2fanrd-enabled ]] && prev=$(<"$STATE_DIR/t2fanrd-enabled")
+    if [[ $prev == enabled ]]; then
+        systemctl enable -q t2fanrd.service && info "re-enabled t2fanrd.service as it was before (starts next boot)"
+    fi
+    rm -rf -- "$STATE_DIR"
+    remove_owned "$BIN"
+    info "done; the SMC controls the fans"
+}
+
+cmd_status() {
+    local drv dir n v
+    drv=$(detect_driver)
+    printf 'SMC driver:      %s\n' "$drv"
+    printf 'mode (config):   %s\n' "$( [[ -r $CONF ]] && conf_mode || echo "not installed ($CONF missing)")"
+    printf 't2-fan.service:  %s, %s\n' "$(systemctl is-enabled "$UNIT_NAME" 2>/dev/null || echo absent)" \
+        "$(systemctl is-active "$UNIT_NAME" 2>/dev/null || true)"
+    printf 't2fanrd.service: %s, %s\n' "$(systemctl is-enabled t2fanrd.service 2>/dev/null || echo absent)" \
+        "$(systemctl is-active t2fanrd.service 2>/dev/null || true)"
+    if [[ $drv == macsmc ]]; then
+        printf 'fan_control:     %s%s\n' "$(cat "$PARAM" 2>/dev/null || echo '?')" \
+            "$( (( $(cat /proc/sys/kernel/tainted 2>/dev/null || echo 0) & 64 )) && echo ' (kernel tainted)' || true)"
+        dir=$(macsmc_dir)
+    elif [[ $drv == applesmc ]]; then
+        dir=$(applesmc_dir)
+    fi
+    printf 'CPU package:     %s\n' "$(v=$(cpu_temp 2>/dev/null) && echo "$((v / 1000)) °C" || echo unknown)"
+    [[ -n ${dir:-} ]] || return 0
+    printf '%-6s %-8s %6s %6s %6s %7s\n' fan label now min max target
+    for n in $(fan_numbers "$dir"); do
+        printf '%-6s %-8s %6s %6s %6s %7s\n' "$n" "$(cat "$dir/fan${n}_label" 2>/dev/null || echo -)" \
+            "$(cat "$dir/fan${n}_input")" "$(cat "$dir/fan${n}_min")" "$(cat "$dir/fan${n}_max")" \
+            "$(cat "$dir/fan${n}_target" 2>/dev/null || cat "$dir/fan${n}_output" 2>/dev/null || echo -)"
+    done
+}
+
+main() {
+    case ${1:-} in
+        add)          shift; cmd_add "$@" ;;
+        remove)       shift; cmd_remove "$@" ;;
+        status)       shift; cmd_status "$@" ;;
+        run)          shift; cmd_run "$@" ;;
+        restore-auto) shift; cmd_restore_auto "$@" ;;
+        -h|--help|help) usage ;;
+        *) usage 1 ;;
+    esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi

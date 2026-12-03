@@ -1,0 +1,331 @@
+#!/usr/bin/env bash
+# t2-bcm-hook — add or remove an mkinitcpio build hook that puts Apple's
+# Broadcom Wi-Fi/Bluetooth firmware (apple-bcm-firmware) into the initramfs
+# on T2 Macs running Arch Linux.
+#
+#   t2-bcm-hook add    [--all | --chip N ...] [--with-modules] [--no-rebuild] [--force]
+#   t2-bcm-hook remove [--no-rebuild]
+#   t2-bcm-hook status
+#
+# Files this script owns (and is the only thing it ever writes or deletes):
+#   /etc/initcpio/install/apple-bcm-firmware        the build hook
+#   /etc/mkinitcpio.conf.d/90-apple-bcm-firmware.conf   enables the hook
+# /etc/mkinitcpio.conf itself is never edited.
+
+set -euo pipefail
+
+readonly HOOK_NAME=apple-bcm-firmware
+readonly HOOK_FILE=/etc/initcpio/install/$HOOK_NAME
+readonly CONF_DIR=/etc/mkinitcpio.conf.d
+readonly CONF_FILE=$CONF_DIR/90-$HOOK_NAME.conf
+readonly PKG=apple-bcm-firmware
+readonly MARKER='# managed-by: t2-bcm-hook'
+
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+info() { printf ':: %s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+
+usage() {
+    sed -n '2,/^$/{s/^# \{0,1\}//;p}' "$0"
+    exit "${1:-0}"
+}
+
+need_root() { [[ $EUID -eq 0 ]] || die "run as root (sudo $0 $*)"; }
+
+is_t2() {
+    # T2 Bridge Controller is PCI 106b:1801
+    local d
+    for d in /sys/bus/pci/devices/*; do
+        [[ $(<"$d/vendor") == 0x106b && $(<"$d/device") == 0x1801 ]] && return 0
+    done
+    return 1
+}
+
+# Print the Broadcom chip numbers on this machine (e.g. 4364), one per line,
+# from the device names in pci.ids ("BCM4364 802.11ac ...").
+detect_chips() {
+    command -v lspci >/dev/null || return 0
+    lspci -d 14e4: 2>/dev/null | grep -oE 'BCM4[0-9]{3}' | sed 's/^BCM//' | sort -u
+}
+
+owned() { [[ -f $1 ]] && grep -qxF "$MARKER" "$1"; }
+
+# Write $2 to $1 atomically, refusing to clobber a file we did not create.
+write_owned() {
+    local dest=$1 content=$2 tmp
+    if [[ -e $dest ]] && ! owned "$dest"; then
+        die "$dest exists and was not created by this script; refusing to overwrite"
+    fi
+    tmp=$(mktemp "${dest}.XXXXXX")
+    printf '%s\n' "$content" >"$tmp"
+    chmod 644 "$tmp"
+    mv -f "$tmp" "$dest"
+}
+
+# Old module names that newer kernels no longer accept, with their new name.
+declare -rA RENAMED_MODULES=(
+    [apple-bce]=t2bce_core   # alias dropped in kernel 7.3
+    [apple_bce]=t2bce_core
+)
+
+# Print "kernel<TAB>module<TAB>config file" for each entry in mkinitcpio's
+# MODULES array that an installed kernel cannot find. Entries ending in "?"
+# are optional to mkinitcpio and skipped. Reads the same files mkinitcpio does.
+#   $1: main config (default /etc/mkinitcpio.conf)  $2: drop-in dir
+missing_modules() {
+    local main=${1:-/etc/mkinitcpio.conf} dir=${2:-$CONF_DIR}
+    local kdir kver m src
+    local -a mods
+
+    # Source the config in a child shell, exactly as mkinitcpio itself does.
+    mapfile -t mods < <(
+        MAIN=$main DIR=$dir bash -c '
+            MODULES=()
+            source "$MAIN" 2>/dev/null
+            for f in "$DIR"/*.conf; do [[ -f $f ]] && source "$f"; done
+            printf "%s\n" "${MODULES[@]}"' 2>/dev/null
+    )
+
+    for kdir in /usr/lib/modules/*/; do
+        [[ -f $kdir/pkgbase ]] || continue   # skip leftovers of removed kernels
+        kver=$(basename "$kdir")
+        for m in "${mods[@]}"; do
+            [[ -z $m || $m == *\? ]] && continue
+            modinfo -k "$kver" -n "$m" &>/dev/null && continue
+            src=$(grep -lF -- "$m" "$main" "$dir"/*.conf 2>/dev/null | paste -sd, -)
+            printf '%s\t%s\t%s\n' "$kver" "$m" "${src:-unknown}"
+        done
+    done
+}
+
+# Warn about MODULES entries that will make mkinitcpio fail. Returns 1 if any.
+check_modules() {
+    local kver m src new found=0
+    while IFS=$'\t' read -r kver m src; do
+        found=1
+        warn "kernel $kver has no module '$m' (MODULES in $src)."
+        new=${RENAMED_MODULES[$m]:-}
+        if [[ -n $new ]]; then
+            warn "  '$m' was renamed to '$new'. To fix it without editing $src, run:"
+            warn "    echo 'MODULES=(\"\${MODULES[@]/#$m/$new}\")' | sudo tee $CONF_DIR/12-${new}-rename.conf"
+        else
+            warn "  fix or remove that entry, or add '?' after it to make it optional."
+        fi
+    done < <(missing_modules)
+    ((found)) && warn "mkinitcpio will report an error for those kernels; t2-bcm-hook did not cause it."
+    return "$found"
+}
+
+# Rebuild every preset. On failure, say what state the hook is in and what
+# to do next instead of exiting with mkinitcpio's status alone.
+#   $1: what the caller just did, e.g. "installed" or "removed"
+rebuild() {
+    local did=$1
+    check_modules || true
+    info "rebuilding initramfs for all presets (mkinitcpio -P)"
+    if mkinitcpio -P; then
+        return 0
+    fi
+    printf '\n' >&2
+    warn "mkinitcpio -P reported errors, so some images may be incomplete."
+    warn "The hook files were $did; that part succeeded."
+    warn "Read the ERROR lines above (and any warnings before them), fix the cause,"
+    warn "then rebuild with:  sudo mkinitcpio -P"
+    warn "Check the result with:  sudo $0 status"
+    exit 1
+}
+
+hook_body() {
+    cat <<'EOF'
+#!/usr/bin/env bash
+# managed-by: t2-bcm-hook
+# mkinitcpio build hook: add Apple Broadcom firmware (apple-bcm-firmware).
+#
+# Settings, read from /etc/mkinitcpio.conf.d/90-apple-bcm-firmware.conf:
+#   APPLE_BCM_CHIPS=(4364 ...)   only these chips; empty = every Apple file
+#   APPLE_BCM_MODULES=1          also add the brcmfmac Wi-Fi driver, plus the
+#                                hci_bcm4377 Bluetooth driver when a chip it
+#                                drives (4377, 4378, 4387, 4388) is selected
+
+build() {
+    local fwdir=/usr/lib/firmware/brcm f n=0
+    local -a globs=()
+
+    if (( ${#APPLE_BCM_CHIPS[@]} )); then
+        local c
+        for c in "${APPLE_BCM_CHIPS[@]}"; do
+            globs+=("$fwdir/brcmfmac${c}"*'apple,'* "$fwdir/brcmbt${c}"*'apple,'*)
+        done
+    else
+        globs+=("$fwdir/"*'apple,'*)
+    fi
+
+    for f in "${globs[@]}"; do
+        [[ -f $f ]] || continue
+        add_file "$f" && n=$((n + 1))
+    done
+
+    if (( n == 0 )); then
+        warning "apple-bcm-firmware: no matching firmware in $fwdir (chips: ${APPLE_BCM_CHIPS[*]:-all})"
+        return 0
+    fi
+
+    if [[ ${APPLE_BCM_MODULES:-0} == 1 ]]; then
+        add_module 'brcmfmac?'
+        add_module 'brcmfmac_wcc?'
+        # hci_bcm4377 only drives these chips' Bluetooth. Adding it also
+        # pulls in its firmware for all of them, so skip it on other Macs.
+        if (( ${#APPLE_BCM_CHIPS[@]} == 0 )) \
+            || [[ " ${APPLE_BCM_CHIPS[*]} " =~ \ (4377|4378|4387|4388)\  ]]; then
+            add_module 'hci_bcm4377?'
+        fi
+    fi
+}
+
+help() {
+    cat <<HELPEOF
+Adds Apple Broadcom Wi-Fi/Bluetooth firmware from apple-bcm-firmware to the
+image, so brcmfmac/hci_bcm4377 can load it before the root filesystem is up.
+Managed by t2-bcm-hook; configure via /etc/mkinitcpio.conf.d/90-apple-bcm-firmware.conf.
+HELPEOF
+}
+EOF
+}
+
+conf_body() {
+    local chips=$1 modules=$2
+    cat <<EOF
+$MARKER
+# Enables the $HOOK_NAME build hook. Remove with: t2-bcm-hook remove
+HOOKS+=($HOOK_NAME)
+APPLE_BCM_CHIPS=($chips)
+APPLE_BCM_MODULES=$modules
+EOF
+}
+
+cmd_add() {
+    local all=0 modules=0 do_rebuild=1 force=0
+    local -a chips=()
+    while (($#)); do
+        case $1 in
+            --all) all=1 ;;
+            --chip) [[ ${2:-} =~ ^4[0-9]{3}$ ]] || die "--chip needs a chip number like 4364"
+                    chips+=("$2"); shift ;;
+            --with-modules) modules=1 ;;
+            --no-rebuild) do_rebuild=0 ;;
+            --force) force=1 ;;
+            -h|--help) usage ;;
+            *) die "unknown option for add: $1" ;;
+        esac
+        shift
+    done
+
+    need_root add
+    command -v mkinitcpio >/dev/null || die "mkinitcpio not found (dracut/booster systems are not supported)"
+    [[ -d $CONF_DIR ]] || die "$CONF_DIR missing; mkinitcpio >= 36 is required for drop-in configs"
+
+    if ! is_t2; then
+        ((force)) || die "no Apple T2 controller (106b:1801) found; use --force to continue anyway"
+        warn "no T2 controller found, continuing because of --force"
+    fi
+
+    if ! pacman -Q "$PKG" &>/dev/null; then
+        info "$PKG is not installed; installing it"
+        pacman -S --needed "$PKG" \
+            || die "could not install $PKG — is the arch-mact2 repository in /etc/pacman.conf?"
+    fi
+
+    if ((all)); then
+        chips=()
+    elif ((${#chips[@]} == 0)); then
+        mapfile -t chips < <(detect_chips)
+        if ((${#chips[@]} == 0)); then
+            warn "could not detect the Broadcom chip; including firmware for every chip (~20 MiB)"
+        else
+            info "detected Broadcom chip(s): ${chips[*]}"
+        fi
+    fi
+
+    install -d -m 755 "$(dirname "$HOOK_FILE")"
+    write_owned "$HOOK_FILE" "$(hook_body)"
+    write_owned "$CONF_FILE" "$(conf_body "${chips[*]}" "$modules")"
+    info "installed $HOOK_FILE"
+    info "enabled hook via $CONF_FILE"
+
+    if ((do_rebuild)); then rebuild installed; else info "skipped rebuild; run 'mkinitcpio -P' when ready"; fi
+}
+
+cmd_remove() {
+    local do_rebuild=1 removed=0 f
+    while (($#)); do
+        case $1 in
+            --no-rebuild) do_rebuild=0 ;;
+            -h|--help) usage ;;
+            *) die "unknown option for remove: $1" ;;
+        esac
+        shift
+    done
+
+    need_root remove
+    # Drop-in first: if the hook file went first, a rebuild in between would fail.
+    for f in "$CONF_FILE" "$HOOK_FILE"; do
+        if [[ ! -e $f ]]; then
+            continue
+        elif owned "$f"; then
+            rm -f -- "$f"; info "removed $f"; removed=1
+        else
+            warn "$f was not created by this script; leaving it alone"
+        fi
+    done
+
+    if ((!removed)); then
+        info "nothing to remove"
+        return 0
+    fi
+    if ((do_rebuild)); then rebuild removed; else info "skipped rebuild; run 'mkinitcpio -P' when ready"; fi
+}
+
+cmd_status() {
+    local img
+    printf 'T2 controller:   %s\n' "$(is_t2 && echo present || echo 'not found')"
+    printf 'package:         %s\n' "$(pacman -Q "$PKG" 2>/dev/null || echo "$PKG not installed")"
+    printf 'detected chips:  %s\n' "$(detect_chips | paste -sd' ' -)"
+    printf 'hook file:       %s\n' "$(owned "$HOOK_FILE" && echo "$HOOK_FILE" || echo absent)"
+    if owned "$CONF_FILE"; then
+        printf 'drop-in:         %s\n' "$CONF_FILE"
+        sed -n 's/^\(APPLE_BCM_[A-Z]*=.*\)/                   \1/p' "$CONF_FILE"
+    else
+        printf 'drop-in:         absent\n'
+    fi
+    if missing_modules | grep -q .; then
+        printf 'MODULES check:   problems found (details below)\n'
+    else
+        printf 'MODULES check:   every entry exists in every installed kernel\n'
+    fi
+    if [[ ! -r /boot || ! -x /boot ]]; then
+        printf 'initramfs:       /boot is not readable; run with sudo to count firmware in the images\n'
+    elif command -v lsinitcpio >/dev/null; then
+        for img in /boot/initramfs-*.img; do
+            [[ -f $img ]] || continue
+            [[ $img == *fallback* ]] && continue
+            printf 'in %-40s %s apple firmware files\n' "$img:" \
+                "$(lsinitcpio "$img" 2>/dev/null | grep -c 'firmware/brcm/.*apple,' || true)"
+        done
+    fi
+    check_modules 2>&1 || true
+}
+
+main() {
+    case ${1:-} in
+        add)    shift; cmd_add "$@" ;;
+        remove) shift; cmd_remove "$@" ;;
+        status) shift; cmd_status "$@" ;;
+        -h|--help|help) usage ;;
+        *) usage 1 ;;
+    esac
+}
+
+# Run only when executed, so the functions can be sourced for testing.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi
