@@ -21,9 +21,55 @@ readonly CONF_FILE=$CONF_DIR/90-$HOOK_NAME.conf
 readonly PKG=apple-bcm-firmware
 readonly MARKER='# managed-by: t2-bcm-hook'
 
-die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+# ------------------------------------------------------------------- output
+# A state is always shown as symbol + word, with colour on top, so the
+# colour never carries the meaning alone. The three 256-colour shades were
+# chosen to stay apart under protan/deutan/tritan simulation (worst
+# CIEDE76 distance 42) and to reach at least 4.5:1 on a dark background.
+# Colour is off for pipes, the journal, TERM=dumb and NO_COLOR.
+want_color() {
+    [[ -n ${CLICOLOR_FORCE:-} ]] && return 0
+    [[ -z ${NO_COLOR:-} && ${TERM:-dumb} != dumb && -t $1 ]]
+}
+# Decided once here: inside $(...) stdout is a pipe, so testing it later
+# would always say "no colour".
+COLOR_OUT=0; want_color 1 && COLOR_OUT=1
+COLOR_ERR=0; want_color 2 && COLOR_ERR=1
+if [[ ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} == *[Uu][Tt][Ff]-8* || ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} == *[Uu][Tt][Ff]8* ]]; then
+    SYM_OK='✓' SYM_BAD='✕' SYM_WARN='!'
+else
+    SYM_OK='+' SYM_BAD='x' SYM_WARN='!'
+fi
+
+# paint ok|bad|warn TEXT [err]: symbol + text, coloured when allowed.
+paint() {
+    local kind=$1 text=$2 on=$COLOR_OUT sym code
+    [[ ${3:-} == err ]] && on=$COLOR_ERR
+    case $kind in
+        ok)   sym=$SYM_OK   code='38;5;86'  ;;   # green  #5fffd7
+        bad)  sym=$SYM_BAD  code='38;5;203' ;;   # red    #ff5f5f
+        warn) sym=$SYM_WARN code='38;5;220' ;;   # yellow #ffd700
+        *)    printf '%s' "$text"; return ;;
+    esac
+    if ((on)); then printf '\e[%sm%s %s\e[0m' "$code" "$sym" "$text"
+    else printf '%s %s' "$sym" "$text"; fi
+}
+
+# state WORD: paint a status word by what it means.
+state() {
+    local kind
+    case ${1,,} in
+        y|yes|enabled|active|present) kind=ok ;;
+        n|no|disabled|failed|masked|'not found'|'not installed') kind=bad ;;
+        inactive|activating|deactivating|reloading|absent) kind=warn ;;
+        *) kind=plain ;;
+    esac
+    paint "$kind" "$1"
+}
+
+die()  { printf '%s\n' "$(paint bad "error: $*" err)" >&2; exit 1; }
 info() { printf ':: %s\n' "$*"; }
-warn() { printf 'warning: %s\n' "$*" >&2; }
+warn() { printf '%s\n' "$(paint warn "warning: $*" err)" >&2; }
 
 usage() {
     sed -n '2,/^$/{s/^# \{0,1\}//;p}' "$0"
@@ -287,29 +333,35 @@ cmd_remove() {
 
 cmd_status() {
     local img
-    printf 'T2 controller:   %s\n' "$(is_t2 && echo present || echo 'not found')"
-    printf 'package:         %s\n' "$(pacman -Q "$PKG" 2>/dev/null || echo "$PKG not installed")"
-    printf 'detected chips:  %s\n' "$(detect_chips | paste -sd' ' -)"
-    printf 'hook file:       %s\n' "$(owned "$HOOK_FILE" && echo "$HOOK_FILE" || echo absent)"
+    local pkg chips n
+    printf 'T2 controller:   %s\n' "$(is_t2 && state present || state 'not found')"
+    if pkg=$(pacman -Q "$PKG" 2>/dev/null); then
+        printf 'package:         %s\n' "$(paint ok "$pkg")"
+    else
+        printf 'package:         %s\n' "$(paint bad "$PKG not installed")"
+    fi
+    chips=$(detect_chips | paste -sd' ' -)
+    printf 'detected chips:  %s\n' "$( [[ -n $chips ]] && echo "$chips" || paint warn none)"
+    printf 'hook file:       %s\n' "$(owned "$HOOK_FILE" && paint ok "$HOOK_FILE" || state absent)"
     if owned "$CONF_FILE"; then
-        printf 'drop-in:         %s\n' "$CONF_FILE"
+        printf 'drop-in:         %s\n' "$(paint ok "$CONF_FILE")"
         sed -n 's/^\(APPLE_BCM_[A-Z]*=.*\)/                   \1/p' "$CONF_FILE"
     else
-        printf 'drop-in:         absent\n'
+        printf 'drop-in:         %s\n' "$(state absent)"
     fi
     if missing_modules | grep -q .; then
-        printf 'MODULES check:   problems found (details below)\n'
+        printf 'MODULES check:   %s\n' "$(paint bad 'problems found (details below)')"
     else
-        printf 'MODULES check:   every entry exists in every installed kernel\n'
+        printf 'MODULES check:   %s\n' "$(paint ok 'every entry exists in every installed kernel')"
     fi
     if [[ ! -r /boot || ! -x /boot ]]; then
-        printf 'initramfs:       /boot is not readable; run with sudo to count firmware in the images\n'
+        printf 'initramfs:       %s\n' "$(paint warn '/boot is not readable; run with sudo to count firmware in the images')"
     elif command -v lsinitcpio >/dev/null; then
         for img in /boot/initramfs-*.img; do
             [[ -f $img ]] || continue
             [[ $img == *fallback* ]] && continue
-            printf 'in %-40s %s apple firmware files\n' "$img:" \
-                "$(lsinitcpio "$img" 2>/dev/null | grep -c 'firmware/brcm/.*apple,' || true)"
+            n=$(lsinitcpio "$img" 2>/dev/null | grep -c 'firmware/brcm/.*apple,' || true)
+            printf 'in %-40s %s\n' "$img:" "$( ((n > 0)) && paint ok "$n apple firmware files" || paint bad "$n apple firmware files")"
         done
     fi
     check_modules 2>&1 || true

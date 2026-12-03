@@ -32,9 +32,55 @@ CONF=${T2FAN_CONF:-/etc/t2-fan.conf}
 CURVE_CONF=${T2FAN_CURVE_CONF:-/etc/t2fand.conf}
 PARAM=$SYS/module/macsmc_hwmon/parameters/fan_control
 
-die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+# ------------------------------------------------------------------- output
+# A state is always shown as symbol + word, with colour on top, so the
+# colour never carries the meaning alone. The three 256-colour shades were
+# chosen to stay apart under protan/deutan/tritan simulation (worst
+# CIEDE76 distance 42) and to reach at least 4.5:1 on a dark background.
+# Colour is off for pipes, the journal, TERM=dumb and NO_COLOR.
+want_color() {
+    [[ -n ${CLICOLOR_FORCE:-} ]] && return 0
+    [[ -z ${NO_COLOR:-} && ${TERM:-dumb} != dumb && -t $1 ]]
+}
+# Decided once here: inside $(...) stdout is a pipe, so testing it later
+# would always say "no colour".
+COLOR_OUT=0; want_color 1 && COLOR_OUT=1
+COLOR_ERR=0; want_color 2 && COLOR_ERR=1
+if [[ ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} == *[Uu][Tt][Ff]-8* || ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} == *[Uu][Tt][Ff]8* ]]; then
+    SYM_OK='✓' SYM_BAD='✕' SYM_WARN='!'
+else
+    SYM_OK='+' SYM_BAD='x' SYM_WARN='!'
+fi
+
+# paint ok|bad|warn TEXT [err]: symbol + text, coloured when allowed.
+paint() {
+    local kind=$1 text=$2 on=$COLOR_OUT sym code
+    [[ ${3:-} == err ]] && on=$COLOR_ERR
+    case $kind in
+        ok)   sym=$SYM_OK   code='38;5;86'  ;;   # green  #5fffd7
+        bad)  sym=$SYM_BAD  code='38;5;203' ;;   # red    #ff5f5f
+        warn) sym=$SYM_WARN code='38;5;220' ;;   # yellow #ffd700
+        *)    printf '%s' "$text"; return ;;
+    esac
+    if ((on)); then printf '\e[%sm%s %s\e[0m' "$code" "$sym" "$text"
+    else printf '%s %s' "$sym" "$text"; fi
+}
+
+# state WORD: paint a status word by what it means.
+state() {
+    local kind
+    case ${1,,} in
+        y|yes|enabled|active|present) kind=ok ;;
+        n|no|disabled|failed|masked|'not found'|'not installed') kind=bad ;;
+        inactive|activating|deactivating|reloading|absent) kind=warn ;;
+        *) kind=plain ;;
+    esac
+    paint "$kind" "$1"
+}
+
+die()  { printf '%s\n' "$(paint bad "error: $*" err)" >&2; exit 1; }
 info() { printf ':: %s\n' "$*"; }
-warn() { printf 'warning: %s\n' "$*" >&2; }
+warn() { printf '%s\n' "$(paint warn "warning: $*" err)" >&2; }
 
 usage() {
     sed -n '2,/^$/{s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]}" | sed '/^managed-by/d'
@@ -419,21 +465,21 @@ cmd_remove() {
 unit_state() {
     local e a
     e=$(systemctl is-enabled "$1" 2>/dev/null) || true
-    [[ -z $e || $e == not-found ]] && { echo absent; return; }
+    [[ -z $e || $e == not-found ]] && { state absent; return; }
     a=$(systemctl is-active "$1" 2>/dev/null) || true
-    printf '%s, %s\n' "$e" "$a"
+    printf '%s, %s\n' "$(state "$e")" "$(state "$a")"
 }
 
 cmd_status() {
     local drv dir n v
     drv=$(detect_driver)
-    printf 'SMC driver:      %s\n' "$drv"
-    printf 'mode (config):   %s\n' "$( [[ -r $CONF ]] && conf_mode || echo "not installed ($CONF missing)")"
+    printf 'SMC driver:      %s\n' "$( [[ $drv == none ]] && paint warn none || echo "$drv")"
+    printf 'mode (config):   %s\n' "$( [[ -r $CONF ]] && conf_mode || paint warn "not installed ($CONF missing)")"
     printf 't2-fan.service:  %s\n' "$(unit_state "$UNIT_NAME")"
     printf 't2fanrd.service: %s\n' "$(unit_state t2fanrd.service)"
     if [[ $drv == macsmc ]]; then
-        printf 'fan_control:     %s%s\n' "$(cat "$PARAM" 2>/dev/null || echo '?')" \
-            "$( (( $(cat /proc/sys/kernel/tainted 2>/dev/null || echo 0) & 64 )) && echo ' (kernel tainted)' || true)"
+        printf 'fan_control:     %s%s\n' "$(state "$(cat "$PARAM" 2>/dev/null || echo '?')")" \
+            "$( (( $(cat /proc/sys/kernel/tainted 2>/dev/null || echo 0) & 64 )) && echo " $(paint warn 'kernel tainted')" || true)"
         dir=$(macsmc_dir)
     elif [[ $drv == applesmc ]]; then
         dir=$(applesmc_dir)

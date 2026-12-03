@@ -28,6 +28,29 @@ Status of testing:
 [docs/chwd-bug-report-drafts.md](docs/chwd-bug-report-drafts.md) holds draft reports for
 CachyOS's hardware tool (`chwd`) about the T2 driver rename in kernel 7.3.
 
+## Reading the output
+
+`status` commands and warnings show every state as a **symbol and a word**, with color
+on top, so they still read without color:
+
+| Symbol | Color | Words |
+|---|---|---|
+| ✓ | green `#5fffd7` (256-color 86) | `Y`, `enabled`, `active`, `present`, things in place |
+| ✕ | red `#ff5f5f` (256-color 203) | `N`, `disabled`, `failed`, `not found`, `not installed`, errors |
+| ! | yellow `#ffd700` (256-color 220) | `inactive`, `absent`, warnings |
+
+- **Colorblind-safe:** the three colors stay clearly apart under simulated protanopia,
+  deuteranopia and tritanopia (smallest CIE76 ΔE: 42).
+- **Contrast:** at least 4.5:1 on a dark background (13.3, 5.6 and 11.9 on `#1e1e1e`).
+  On a light background they fall below 4.5:1, so there the symbol and word carry the
+  meaning.
+- **When color is off:** for pipes, the systemd journal, `TERM=dumb`, and when `NO_COLOR` is set.
+  `CLICOLOR_FORCE=1` turns it on anyway.
+- **ASCII fallback:** without a UTF-8 locale, the symbols become `+`, `x` and `!`.
+
+The color follows the word, not whether it's good for your setup. For example,
+`fan_control: ✕ N` is red even though `N` is the correct value in `smc` mode.
+
 ## How the scripts fit into the system
 
 Every box has both a **shape** and a **color** (Okabe–Ito palette):
