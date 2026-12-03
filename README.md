@@ -100,3 +100,10 @@ to this repo.
 Clone with `git clone --recurse-submodules` to get the submodule. Before relying on it,
 read [Building from the submodule](docs/t2-bcm-hook.md#building-from-the-submodule): its
 downloads currently return 404, and it doesn't verify what it downloads.
+
+## License
+
+MIT, see [LICENSE](LICENSE). It covers the code written for this repo.
+The files in [vendor/](vendor/README.md) keep their own licenses (BSD-3-Clause and MIT),
+and the `modules/apple-bcm-firmware` submodule is a separate project under its own license.
+Apple's firmware is not part of this repo and is not covered (see Firmware licensing above).
