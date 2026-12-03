@@ -4,6 +4,7 @@
 # on T2 Macs running Arch Linux.
 #
 #   t2-bcm-hook add    [--all | --chip N ...] [--with-modules] [--no-rebuild] [--force]
+#                      [--source auto|recovery|submodule|repo] [--macos sonoma|ventura|monterey]
 #   t2-bcm-hook remove [--no-rebuild]
 #   t2-bcm-hook status
 #
@@ -12,9 +13,15 @@
 #   /etc/mkinitcpio.conf.d/90-apple-bcm-firmware.conf   enables the hook
 # /etc/mkinitcpio.conf itself is never edited.
 #
-# If apple-bcm-firmware isn't installed, add builds it from the git
-# submodule modules/apple-bcm-firmware when that's checked out, otherwise
-# installs it from a configured repository (arch-mact2).
+# Where apple-bcm-firmware comes from (--source):
+#   auto       (default) only if it isn't installed: the submodule
+#              modules/apple-bcm-firmware when checked out, else a repository
+#   recovery   download a macOS Recovery image from Apple, verify it, extract
+#              the firmware and install it as a local package. For Macs with no
+#              macOS left. Needs an internet connection and ~1 GiB in /var/tmp
+#   submodule  build modules/apple-bcm-firmware's PKGBUILD
+#   repo       pacman -S from a configured repository (arch-mact2)
+# An explicit --source installs even when the package is already there.
 
 set -euo pipefail
 
@@ -29,6 +36,19 @@ readonly MARKER='# managed-by: t2-bcm-hook'
 SCRIPT_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 readonly SCRIPT_DIR
 readonly FW_SRC_DIR=$SCRIPT_DIR/modules/apple-bcm-firmware
+readonly MACRECOVERY=$SCRIPT_DIR/vendor/opencore/macrecovery.py
+readonly RENAME_FW=$SCRIPT_DIR/vendor/t2linux/rename_firmware.py
+# /var/tmp, not /tmp: /tmp is often in RAM, and the Recovery image is ~750 MiB.
+# The variable is for tests.
+readonly WORK_PARENT=${T2_BCM_HOOK_TMPDIR:-/var/tmp}
+# Board IDs whose Recovery image is that macOS version, from OpenCorePkg 1.0.8
+# Utilities/macrecovery/recovery_urls.txt. firmware.sh says Monterey or later
+# has the complete Bluetooth firmware, so older versions aren't offered.
+declare -rA RECOVERY_BOARD=(
+    [monterey]=Mac-E43C1C25D4880AD6
+    [ventura]=Mac-B4831CEBD52A0C4C
+    [sonoma]=Mac-827FAC58A8FDFA22
+)
 
 # ------------------------------------------------------------------- output
 # A state is always shown as symbol + word, with colour on top, so the
@@ -271,12 +291,33 @@ install_firmware_pkg() {
     fi
 }
 
-build_firmware_pkg() {
-    local user=${SUDO_USER:-} tmp pkgfile
-    # makepkg refuses to run as root, so build as the account that ran sudo.
+# makepkg refuses to run as root, so packages are built as the account that
+# ran sudo.
+build_user() {
+    local user=${SUDO_USER:-}
     [[ -n $user && $user != root ]] \
-        || die "building $PKG needs a normal user: run this with sudo from your own account, or run 'makepkg -si' in $FW_SRC_DIR yourself"
-    info "$PKG is not installed; building it from $FW_SRC_DIR"
+        || die "building $PKG needs a normal user: run this with sudo from your own account"
+    printf '%s\n' "$user"
+}
+
+# Build the PKGBUILD in $2 as user $1 and install the result. $3 is extra
+# pacman -U flags.
+makepkg_install() {
+    local user=$1 dir=$2 pkgfile
+    # PKGDEST/SRCDEST/BUILDDIR override any locations in the user's makepkg.conf.
+    (cd "$dir" && sudo -u "$user" -H env PKGDEST="$dir" SRCDEST="$dir" BUILDDIR="$dir" makepkg --noconfirm) \
+        || die "makepkg failed; see the output above"
+    pkgfile=$(find "$dir" -maxdepth 1 -name "$PKG-*.pkg.tar.*" ! -name '*.sig' | sort | tail -1)
+    [[ -n $pkgfile ]] || die "makepkg finished but produced no $PKG package"
+    # shellcheck disable=SC2086  # $3 is a word list of flags
+    pacman -U ${3:-} "$pkgfile" || die "could not install $pkgfile"
+    info "installed $(basename "$pkgfile")"
+}
+
+build_firmware_pkg() {
+    local user tmp
+    user=$(build_user) || exit 1
+    info "building $PKG from $FW_SRC_DIR"
     warn "its PKGBUILD downloads the firmware from a third-party mirror and skips checksum checks (sha256sums=SKIP)"
 
     # makedepends from the PKGBUILD, plus git for its git source and
@@ -289,20 +330,119 @@ build_firmware_pkg() {
     # shellcheck disable=SC2064  # expand $tmp now, it's local
     trap "rm -rf -- '$tmp'" EXIT
     install -o "$user" -m 644 "$FW_SRC_DIR/PKGBUILD" "$tmp/PKGBUILD"
-    # PKGDEST/SRCDEST/BUILDDIR override any locations in the user's makepkg.conf.
-    (cd "$tmp" && sudo -u "$user" -H env PKGDEST="$tmp" SRCDEST="$tmp" BUILDDIR="$tmp" makepkg --noconfirm) \
-        || die "makepkg failed; see the output above"
-
-    pkgfile=$(find "$tmp" -maxdepth 1 -name "$PKG-*.pkg.tar.*" ! -name '*.sig' | sort | tail -1)
-    [[ -n $pkgfile ]] || die "makepkg finished but produced no $PKG package"
-    pacman -U --needed "$pkgfile" || die "could not install $pkgfile"
-    info "installed $(basename "$pkgfile") built from $FW_SRC_DIR"
+    makepkg_install "$user" "$tmp" --needed
     rm -rf -- "$tmp"
     trap - EXIT
 }
 
+# Print the firmware files for the given chips (e.g. 4364) that the installed
+# package has and the tar $1 lacks. Replacing the package would delete them.
+fw_dropped() {
+    local tar=$1; shift
+    local c re
+    (($#)) || return 0
+    pacman -Q "$PKG" &>/dev/null || return 0
+    re=$(for c in "$@"; do printf 'brcm(fmac|bt)%s|' "$c"; done)
+    re="^(${re%|})"
+    comm -23 \
+        <(pacman -Qlq "$PKG" | sed -n 's#^/usr/lib/firmware/brcm/##p' | grep -E "$re" | sort) \
+        <(tar -tf "$tar" | grep -E "$re" | sort)
+}
+
+# Get the firmware from a macOS Recovery image, for Macs whose macOS (and so
+# its copy in /usr/share/firmware) is gone. Everything but pacman -U runs as
+# the user who ran sudo.
+build_recovery_pkg() {
+    local macos=$1 force=$2; shift 2
+    local -a chips=("$@")
+    local user tmp dmg root fw ver c n
+    local -a dropped
+    [[ -f $MACRECOVERY && -f $RENAME_FW ]] || die "vendor/ files are missing next to this script; re-clone the repository"
+    user=$(build_user) || exit 1
+    info "getting $PKG from the macOS $macos Recovery image on Apple's servers (about 750 MiB)"
+    pacman -S --needed --asdeps python 7zip base-devel || die "could not install python, 7zip and base-devel"
+
+    tmp=$(sudo -u "$user" mktemp -d -p "$WORK_PARENT" t2-bcm-recovery.XXXXXX)
+    # shellcheck disable=SC2064  # expand $tmp now, it's local
+    trap "rm -rf -- '$tmp'" EXIT
+
+    # macrecovery checks the image against a chunklist signed with Apple's
+    # key, so plain HTTP from Apple is fine; it exits non-zero on a mismatch.
+    sudo -u "$user" -H python3 -I "$MACRECOVERY" -b "${RECOVERY_BOARD[$macos]}" \
+            -m 00000000000000000 -o "$tmp/dl" download \
+        || die "downloading or verifying the Recovery image failed; see the output above"
+    dmg=$tmp/dl/BaseSystem.dmg
+    [[ -f $dmg ]] || die "the download finished but $dmg is missing"
+
+    # 7z reads the HFS+ volume inside the DMG directly: no loop device, no
+    # mount, no root. The volume's name differs between versions, so find it.
+    root=$(sudo -u "$user" 7z l -ba -slt "$dmg" | sed -n 's#^Path = \([^/]*\)/usr/share/firmware$#\1#p' | head -1)
+    [[ -n $root ]] || die "no usr/share/firmware in the Recovery image; try another --macos"
+    sudo -u "$user" 7z x -y -bso0 -bsp0 -o"$tmp/x" "$dmg" \
+            "$root/usr/share/firmware" "$root/System/Library/CoreServices/SystemVersion.plist" \
+        || die "7z could not extract the firmware from the image"
+    rm -f -- "$dmg"
+    fw=$tmp/x/$root/usr/share/firmware
+
+    ver=$(sudo -u "$user" python3 -I -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["ProductVersion"])' \
+            "$tmp/x/$root/System/Library/CoreServices/SystemVersion.plist") \
+        && [[ $ver =~ ^[0-9]+(\.[0-9]+)*$ ]] \
+        || die "could not read the macOS version from the image"
+    info "the image is macOS $ver"
+
+    sudo -u "$user" python3 -I "$RENAME_FW" "$fw" "$tmp/firmware.tar" \
+        || die "renaming the firmware failed; see the output above"
+
+    for c in "${chips[@]}"; do
+        n=$(tar -tf "$tmp/firmware.tar" | grep -c "^brcmfmac$c" || true)
+        ((n > 0)) || die "macOS $ver's Recovery image has no Wi-Fi firmware for BCM$c; try another --macos"
+        info "BCM$c: $n Wi-Fi firmware files in macOS $ver"
+    done
+    if ((${#chips[@]} == 0)) && pacman -Q "$PKG" &>/dev/null; then
+        warn "no chip given, so it can't check which of the installed $PKG's files your Mac needs"
+    fi
+    mapfile -t dropped < <(fw_dropped "$tmp/firmware.tar" ${chips[@]+"${chips[@]}"})
+    if ((${#dropped[@]})); then
+        warn "the installed $(pacman -Q "$PKG") has ${#dropped[@]} file(s) for your chip that macOS $ver doesn't:"
+        printf '    %s\n' "${dropped[@]}" >&2
+        ((force)) || die "not replacing it, so Wi-Fi keeps working; add --force to replace it anyway, or try another --macos"
+        warn "replacing it anyway because of --force"
+    fi
+
+    install -d -o "$user" "$tmp/pkg"
+    sudo -u "$user" mv "$tmp/firmware.tar" "$tmp/pkg/firmware.tar"
+    recovery_pkgbuild "$ver" "$macos" "$(sha256sum "$tmp/pkg/firmware.tar" | cut -d' ' -f1)" \
+        | sudo -u "$user" tee "$tmp/pkg/PKGBUILD" >/dev/null
+    # No --needed: an explicit --source recovery replaces whatever is installed.
+    makepkg_install "$user" "$tmp/pkg"
+    rm -rf -- "$tmp"
+    trap - EXIT
+}
+
+recovery_pkgbuild() {
+    cat <<EOF
+# Generated by t2-bcm-hook --source recovery. The firmware is Apple's and
+# isn't redistributable: keep this package to yourself.
+pkgname=$PKG
+pkgver=$1
+pkgrel=1
+pkgdesc="Wi-Fi and Bluetooth firmware for T2 Macs, from the macOS $1 ($2) Recovery image"
+arch=(any)
+license=(LicenseRef-Apple-proprietary)
+replaces=(apple-bcm-wifi-firmware)
+source=(firmware.tar)
+noextract=(firmware.tar)
+sha256sums=($3)
+
+package() {
+    install -d "\$pkgdir/usr/lib/firmware/brcm"
+    tar -xf "\$srcdir/firmware.tar" --no-same-owner -C "\$pkgdir/usr/lib/firmware/brcm"
+}
+EOF
+}
+
 cmd_add() {
-    local all=0 modules=0 do_rebuild=1 force=0
+    local all=0 modules=0 do_rebuild=1 force=0 source=auto macos=
     local -a chips=()
     while (($#)); do
         case $1 in
@@ -312,6 +452,12 @@ cmd_add() {
             --with-modules) modules=1 ;;
             --no-rebuild) do_rebuild=0 ;;
             --force) force=1 ;;
+            --source) [[ ${2:-} =~ ^(auto|recovery|submodule|repo)$ ]] \
+                          || die "--source needs auto, recovery, submodule or repo"
+                      source=$2; shift ;;
+            --macos) case ${2:-} in monterey|ventura|sonoma) macos=$2 ;;
+                         *) die "--macos needs sonoma, ventura or monterey" ;; esac
+                     shift ;;
             -h|--help) usage ;;
             *) die "unknown option for add: $1" ;;
         esac
@@ -327,7 +473,7 @@ cmd_add() {
         warn "no T2 controller found, continuing because of --force"
     fi
 
-    pacman -Q "$PKG" &>/dev/null || install_firmware_pkg
+    [[ -z $macos || $source == recovery ]] || die "--macos only applies to --source recovery"
 
     if ((all)); then
         chips=()
@@ -339,6 +485,14 @@ cmd_add() {
             info "detected Broadcom chip(s): ${chips[*]}"
         fi
     fi
+
+    case $source in
+        auto)      pacman -Q "$PKG" &>/dev/null || install_firmware_pkg ;;
+        recovery)  build_recovery_pkg "${macos:-sonoma}" "$force" ${chips[@]+"${chips[@]}"} ;;
+        submodule) fw_src_present || die "$FW_SRC_DIR is not checked out; run 'git submodule update --init'"
+                   build_firmware_pkg ;;
+        repo)      pacman -S --needed "$PKG" || die "could not install $PKG from the configured repositories" ;;
+    esac
 
     install -d -m 755 "$(dirname "$HOOK_FILE")"
     write_owned "$HOOK_FILE" "$(hook_body)"
@@ -385,6 +539,7 @@ cmd_status() {
     printf 'T2 controller:   %s\n' "$(is_t2 && state present || state 'not found')"
     if pkg=$(pacman -Q "$PKG" 2>/dev/null); then
         printf 'package:         %s\n' "$(paint ok "$pkg")"
+        printf 'package from:    %s\n' "$(pacman -Qi "$PKG" | sed -n 's/^Description *: //p')"
     else
         printf 'package:         %s\n' "$(paint bad "$PKG not installed")"
     fi

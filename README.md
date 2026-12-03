@@ -90,7 +90,12 @@ flowchart LR
 This repo contains no firmware. `t2-bcm-hook` uses the `apple-bcm-firmware` files already
 on your system. If they're missing, it can build them from the
 `modules/apple-bcm-firmware` submodule, which is a PKGBUILD, not the firmware itself.
-Apple's `*apple,*` firmware has no redistribution license, so don't add it to this repo.
+On a Mac with no macOS left, `--source recovery` downloads a macOS Recovery image from
+Apple and builds the package on your machine (see
+[No macOS left](docs/t2-bcm-hook.md#no-macos-left-firmware-from-apples-recovery-image)).
+The code it runs for that is pinned in [vendor/](vendor/README.md). Apple's `*apple,*`
+firmware has no redistribution license, so don't add it, or a package built from it,
+to this repo.
 
 Clone with `git clone --recurse-submodules` to get the submodule. Before relying on it,
 read [Building from the submodule](docs/t2-bcm-hook.md#building-from-the-submodule): its

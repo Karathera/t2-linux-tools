@@ -8,6 +8,7 @@ initramfs images afterwards.
 
 ```bash
 sudo ./t2-bcm-hook add       # install + enable the hook, rebuild initramfs
+sudo ./t2-bcm-hook add --source recovery   # no macOS left: get the firmware from Apple first
 sudo ./t2-bcm-hook remove    # disable + delete the hook, rebuild initramfs
 ./t2-bcm-hook status         # show what is installed (no root needed)
 ```
@@ -27,7 +28,7 @@ sudo ./t2-bcm-hook remove    # disable + delete the hook, rebuild initramfs
 | **Wi‑Fi chips** | Every chip in `apple-bcm-firmware`: BCM4355, 4364, 4377, 4378, 4387 |
 | **Bluetooth chips** | BCM4377, 4378, 4387, 4388 (`hci_bcm4377` driver) |
 | **Kernels / presets** | Every mkinitcpio preset, rebuilt together with `mkinitcpio -P` (UKIs built by presets included) |
-| **Package source** | If `apple-bcm-firmware` is missing, builds it from the `modules/apple-bcm-firmware` submodule's PKGBUILD when that's checked out, otherwise installs it from a configured repository (`arch-mact2`). See [Building from the submodule](#building-from-the-submodule) |
+| **Package source** | By default, only if `apple-bcm-firmware` is missing: the `modules/apple-bcm-firmware` submodule's PKGBUILD when that's checked out, otherwise a configured repository (`arch-mact2`). With `--source recovery`, a macOS Recovery image downloaded from Apple, for Macs with no macOS left. See [No macOS left](#no-macos-left-firmware-from-apples-recovery-image) and [Building from the submodule](#building-from-the-submodule) |
 | **Broken `MODULES` entries** | Before rebuilding, checks every `MODULES` entry against every installed kernel and names the config file that lists any missing one. Suggests the new name for known renames (`apple-bce` → `t2bce_core` in kernel 7.3) |
 | **Firmware updates** | Handled automatically: mkinitcpio's own pacman hook rebuilds whenever `usr/lib/firmware/*` changes |
 
@@ -39,7 +40,11 @@ sudo ./t2-bcm-hook remove    # disable + delete the hook, rebuild initramfs
 | `add` | `--chip N` | Includes firmware for chip `N` (e.g. `4364`). Can be repeated |
 | `add` | `--all` | Includes firmware for every chip |
 | `add` | `--with-modules` | Also puts the Wi‑Fi driver (`brcmfmac`, `brcmfmac_wcc`) in the initramfs. Adds the Bluetooth driver `hci_bcm4377` only when a selected chip uses it (4377, 4378, 4387, 4388, or `--all`), because it also pulls in firmware for every one of those chips |
-| `add` | `--force` | Continues even when no T2 controller is found |
+| `add` | `--force` | Continues even when no T2 controller is found. With `--source recovery`, also replaces an installed package that has firmware files for your chip the new one lacks |
+| `add` | `--source auto` | Default. Installs the package only if it's missing, from the submodule or else a repository |
+| `add` | `--source recovery` | Gets the firmware from a macOS Recovery image on Apple's servers and installs it as a local package, even if one is installed. Needs internet and about 1 GiB free in `/var/tmp` |
+| `add` | `--source submodule` / `repo` | Builds the submodule's PKGBUILD, or runs `pacman -S`, even if the package is installed |
+| `add` | `--macos sonoma` / `ventura` / `monterey` | Which Recovery image `--source recovery` downloads. Default `sonoma` |
 | `add`, `remove` | `--no-rebuild` | Changes the files but doesn't run `mkinitcpio -P` |
 
 ### Files it owns
@@ -81,20 +86,25 @@ flowchart TD
     M -- yes --> T["is_t2()"]:::fn
     T --> T2{"T2 controller<br/>106b:1801 found?"}:::check
     T2 -- "no, without --force" --> E3{{"error: not a T2 Mac"}}:::err
-    T2 -- "yes, or --force" --> P[["pacman -Q apple-bcm-firmware"]]:::ext
-    P -- missing --> SM{"submodule PKGBUILD<br/>checked out?"}:::check
-    SM -- "yes" --> MP[["makepkg as SUDO_USER<br/>in a temp copy"]]:::ext
-    MP -- fails --> E6{{"error: makepkg failed"}}:::err
-    MP -- ok --> PU[["pacman -U built package"]]:::ext
-    PU --> C
-    SM -- "no" --> PI[["pacman -S --needed apple-bcm-firmware"]]:::ext
-    PI -- fails --> E4{{"error: add the arch-mact2 repo<br/>or init the submodule"}}:::err
-    P -- installed --> C{"--all or --chip given?"}:::check
-    PI -- ok --> C
+    T2 -- "yes, or --force" --> C{"--all or --chip given?"}:::check
     C -- no --> D["detect_chips()"]:::fn
     D --> L[["lspci -d 14e4:"]]:::ext
-    L --> W
-    C -- yes --> W["write_owned() ×2"]:::fn
+    L --> S
+    C -- yes --> S{"--source?"}:::check
+    S -- "auto (default)" --> P[["pacman -Q apple-bcm-firmware"]]:::ext
+    P -- installed --> W
+    P -- missing --> SM{"submodule PKGBUILD<br/>checked out?"}:::check
+    SM -- "yes" --> MP
+    SM -- "no" --> PI
+    S -- "submodule" --> MP[["makepkg as SUDO_USER<br/>in a temp copy"]]:::ext
+    S -- "repo" --> PI[["pacman -S --needed apple-bcm-firmware"]]:::ext
+    S -- "recovery" --> REC["build_recovery_pkg()<br/>(next diagram)"]:::fn
+    MP -- fails --> E6{{"error: makepkg failed"}}:::err
+    MP -- ok --> PU[["pacman -U built package"]]:::ext
+    REC --> PU
+    PI -- fails --> E4{{"error: add the arch-mact2 repo<br/>or init the submodule"}}:::err
+    PI -- ok --> W
+    PU --> W["write_owned() ×2"]:::fn
     W -. "hook_body()" .-> F1[("/etc/initcpio/install/<br/>apple-bcm-firmware")]:::file
     W -. "conf_body()" .-> F2[("/etc/mkinitcpio.conf.d/<br/>90-apple-bcm-firmware.conf")]:::file
     W --> NR{"--no-rebuild?"}:::check
@@ -231,6 +241,81 @@ warning: mkinitcpio will report an error for those kernels; t2-bcm-hook did not 
 ```
 
 Run `./t2-bcm-hook status` at any time to see the same check without changing anything.
+
+## No macOS left: firmware from Apple's Recovery image
+
+The firmware ships with macOS, in `/usr/share/firmware`. Once macOS is deleted, the
+usual ways to copy it over no longer work: t2linux's `firmware.sh copy_to_efi` runs
+on macOS, and its `get_from_efi` needs that earlier copy. Apple's macOS Recovery
+images contain the same folder, and anyone can download them from Apple, so
+`--source recovery` gets the firmware from there:
+
+```bash
+sudo ./t2-bcm-hook add --source recovery --with-modules
+```
+
+It needs a working internet connection (Ethernet, USB tethering, or a phone hotspot
+over USB) and about 1 GiB free in `/var/tmp`. Run it with `sudo` from your own
+account: everything except the two pacman steps runs as that account, not as root.
+
+```mermaid
+flowchart TD
+    A(["add --source recovery"]):::cmd --> U{"run with sudo from<br/>a normal account?"}:::check
+    U -- no --> E1{{"error: needs SUDO_USER"}}:::err
+    U -- yes --> DEP[["pacman -S --needed --asdeps<br/>python 7zip base-devel (root)"]]:::ext
+    DEP --> MR[["vendor/opencore/macrecovery.py<br/>download (as SUDO_USER)"]]:::ext
+    MR -. "BaseSystem.dmg + .chunklist<br/>from Apple" .-> DMG[("/var/tmp/<br/>t2-bcm-recovery.*/")]:::file
+    MR --> V{"chunklist signed by Apple<br/>and every chunk matches?"}:::check
+    V -- no --> E2{{"error: download or<br/>verification failed"}}:::err
+    V -- yes --> X[["7z x: usr/share/firmware<br/>and SystemVersion.plist"]]:::ext
+    X -. "reads" .-> DMG
+    X --> RN[["vendor/t2linux/rename_firmware.py<br/>→ firmware.tar"]]:::ext
+    RN --> CH{"Wi-Fi firmware for<br/>each of your chips?"}:::check
+    CH -- no --> E3{{"error: try another --macos"}}:::err
+    CH -- yes --> DR{"would replacing the installed<br/>package drop files for your chip?"}:::check
+    DR -- "yes, without --force" --> E4{{"error: lists the files,<br/>keeps the installed package"}}:::err
+    DR -- "no, or --force" --> PB["recovery_pkgbuild()"]:::fn
+    PB -. "writes" .-> PKB[("PKGBUILD<br/>pkgver = macOS version")]:::file
+    PB --> MP[["makepkg (as SUDO_USER)"]]:::ext
+    MP --> PU[["pacman -U (root)"]]:::ext
+    PU --> CL(["temp folder deleted"]):::cmd
+
+    classDef cmd   fill:#0072B2,stroke:#000,color:#fff
+    classDef check fill:#E69F00,stroke:#000,color:#000
+    classDef fn    fill:#56B4E9,stroke:#000,color:#000
+    classDef ext   fill:#CC79A7,stroke:#000,color:#000
+    classDef file  fill:#009E73,stroke:#000,color:#000
+    classDef err   fill:#D55E00,stroke:#000,color:#000
+```
+
+How it differs from firmware.sh's own `get_from_online`, which does the same job:
+
+| | firmware.sh `get_from_online` | `t2-bcm-hook --source recovery` |
+|---|---|---|
+| Downloader | `fetch-macOS-v2.py`, fetched from OSX-KVM's `master` branch at run time | OpenCore's `macrecovery.py`, pinned in `vendor/` |
+| Image check | The downloader's own | Chunklist signed by Apple, every chunk hashed |
+| Opening the image | `dmg2img` (AUR), a loop device and `mount`, as root | `7z`, from the official repositories, as your user |
+| Where the files go | Unpacked into `/lib/firmware/brcm`; no package owns them | A pacman package named `apple-bcm-firmware`, so `pacman -R` removes it |
+
+The package version is the image's macOS version (for example `14.6.1-1`). The pacman
+database marks where it came from: `status` shows it as `package from:`.
+
+> [!WARNING]
+> **A Recovery image may have fewer files than the package you have now.** On
+> 2026-12-03, the Sonoma Recovery image (macOS 14.6.1) had 68 BCM4364 files. The
+> `arch-mact2` package 14.0-1 had 108. Missing were the `kahana` and `sid` boards and
+> older revisions of the `maui`, `kauai` and `ekans` settings files. Whether your Mac
+> needs any of them depends on its board. Not checked yet: run
+> `sudo dmesg | grep brcmfmac` to see which files your Wi‑Fi loads.
+>
+> So when a package is already installed, `--source recovery` compares the two first.
+> If the new one lacks files for your chip, it lists them and stops without changing
+> anything. `--force` replaces the package anyway. Or try another `--macos`.
+
+What was tested: the Sonoma image was downloaded, verified, extracted, renamed and
+built into a package by the real `makepkg`, as a normal user. The two `pacman` steps
+were stubbed: nothing was installed, and nothing ran as root. Monterey and Ventura
+weren't tried. The package isn't redistributable: it contains Apple's firmware.
 
 ## Building from the submodule
 
