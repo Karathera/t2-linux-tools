@@ -94,4 +94,4 @@ Apple's `*apple,*` firmware has no redistribution license, so don't add it to th
 
 Clone with `git clone --recurse-submodules` to get the submodule. Before relying on it,
 read [Building from the submodule](docs/t2-bcm-hook.md#building-from-the-submodule): its
-downloads currently return 404, and its fork publishes built packages on every push.
+downloads currently return 404, and it doesn't verify what it downloads.

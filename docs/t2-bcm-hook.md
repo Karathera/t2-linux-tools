@@ -235,8 +235,8 @@ Run `./t2-bcm-hook status` at any time to see the same check without changing an
 ## Building from the submodule
 
 `modules/apple-bcm-firmware` is a git submodule
-([Karathera/apple-bcm-firmware](https://github.com/Karathera/apple-bcm-firmware), branch
-`senpai`). It holds a PKGBUILD, not firmware. When `apple-bcm-firmware` isn't installed and
+([NoaHimesaka1873/apple-bcm-firmware](https://github.com/NoaHimesaka1873/apple-bcm-firmware),
+branch `senpai`, pinned at `805a1ff`). It holds a PKGBUILD, not firmware. When `apple-bcm-firmware` isn't installed and
 the submodule is checked out, `add`:
 
 1. installs the build tools with pacman (`python`, `tar`, `git`, `base-devel`),
@@ -255,11 +255,6 @@ the submodule is checked out, `add`:
 > **It doesn't verify what it downloads.** The tarballs use `sha256sums=SKIP`, and the
 > `asahi-installer` git source is a third-party fork that isn't pinned to a commit. The
 > build runs Python from that fork.
-
-> [!CAUTION]
-> The fork's GitHub Actions workflow builds the package on every push and publishes it
-> as a **public release**. Pushing commits to the fork would redistribute Apple's
-> firmware. Disable Actions on the fork, or remove the workflow, before pushing to it.
 
 Clone with the submodule:
 
