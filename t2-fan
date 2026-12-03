@@ -329,6 +329,8 @@ StartLimitBurst=5
 Type=notify
 NotifyAccess=all
 ExecStart=$BIN run
+# smc mode exits after its check; stay "active" so status doesn't look failed.
+RemainAfterExit=yes
 # Runs after every stop, crash, kill or watchdog timeout.
 ExecStopPost=$BIN restore-auto
 Restart=on-failure
