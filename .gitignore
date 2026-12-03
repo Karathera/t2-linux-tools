@@ -1,2 +1,6 @@
 # Release zips are built from the repo, not stored in it
 *.zip
+
+# Python bytecode caches, created when the vendored scripts run
+__pycache__/
+*.pyc
