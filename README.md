@@ -37,7 +37,7 @@ you run, double-edged boxes are system tools, cylinders are files, and square bo
 what happens at boot.
 
 ```mermaid
-flowchart LR
+flowchart TD
     BCM(["t2-bcm-hook add"]):::cmd -- "if missing" --> PAC[["pacman: install<br/>apple-bcm-firmware"]]:::ext
     PAC -. "writes" .-> FW[("/usr/lib/firmware/brcm")]:::file
     BCM -. "writes" .-> H[("mkinitcpio hook<br/>+ drop-in config")]:::file
