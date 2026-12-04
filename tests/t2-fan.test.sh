@@ -85,9 +85,10 @@ EOF
 
 # fan_env CMD...: run CMD in a subshell with the t2-fan copy sourced, the
 # stubs first in PATH and the fake /sys (default: macsmc). sleep returns at
-# once; with T_LOOP set, the curve loop's first sleep prints every fan
-# target ("SEEN fan1_target=3600") and exits, which runs the loop's exit
-# trap just as a stop or crash would.
+# once; with T_LOOP=N set, each of the curve loop's sleeps prints every fan
+# target ("SEEN fan1_target=3600 pass=1"), and the Nth exits, which runs the
+# loop's exit trap just as a stop or crash would. T_TEMPS="m°C ..." sets the
+# CPU temperature for passes 2, 3, ...
 fan_env() {
     (
         export PATH=$TEST_TMP/bin:$PATH
@@ -95,11 +96,14 @@ fan_env() {
         export T2FAN_CONF=$ROOT/etc/t2-fan.conf T2FAN_CURVE_CONF=$ROOT/etc/t2fand.conf
         # shellcheck source=../t2-fan
         source "$FAN"
+        T_PASS=0
         sleep() {
             [[ -n ${T_LOOP:-} ]] || return 0
-            local f
-            for f in "$T2FAN_SYS"/class/hwmon/*/fan*_target; do echo "SEEN ${f##*/}=$(<"$f")"; done
-            exit 0
+            local f; local -a temps=(${T_TEMPS:-})
+            T_PASS=$((T_PASS + 1))
+            for f in "$T2FAN_SYS"/class/hwmon/*/fan*_target; do echo "SEEN ${f##*/}=$(<"$f") pass=$T_PASS"; done
+            ((T_PASS < T_LOOP)) || exit 0
+            echo "${temps[T_PASS - 1]}" > "$T2FAN_SYS/class/hwmon/hwmon0/temp2_input"
         }
         "$@"
     )
@@ -147,9 +151,18 @@ expect "fan 3, no section: t2fanrd's defaults" 0 '^55 75 linear false$' -- fan_e
 rm -f -- "$ROOT/etc/t2fand.conf"
 expect "no t2fand.conf: t2fanrd's defaults"    0 '^55 75 linear false$' -- fan_env curve_settings 1
 
-section "t2-fan.conf (conf_mode, conf_interval)"
+section "t2-fan.conf (conf_mode, conf_interval, conf_ramp_down)"
 expect "no config: smc"              0 '^smc$'   -- fan_env conf_mode
 expect "no config: interval 2"       0 '^2$'     -- fan_env conf_interval
+expect "no config: ramp-down 50"     0 '^50$'    -- fan_env conf_ramp_down
+for r in 0 120 050; do
+    conf "RAMP_DOWN=$r"
+    expect "RAMP_DOWN=$r" 0 "^$((10#$r))\$" '!warning' -- fan_env conf_ramp_down
+done
+for r in fast -5 10000; do
+    conf "RAMP_DOWN=$r"
+    expect "RAMP_DOWN=$r: warns, 50" 0 'not 0-9999' '^50$' -- fan_env conf_ramp_down
+done
 conf 'MODE=curve   # a comment' '  INTERVAL=5' '#MODE=smc'
 expect "MODE=curve, comment ignored" 0 '^curve$' -- fan_env conf_mode
 expect "INTERVAL=5"                  0 '^5$'     -- fan_env conf_interval
@@ -228,6 +241,32 @@ expect "curve from t2fand.conf, INTERVAL=1" 0 'SEEN fan1_target=2400' 'SEEN fan2
     'NOTIFY WATCHDOG_USEC=5000000' -- with_env T_LOOP=1 NOTIFY_SOCKET=/fake fan_env main run
 rm -f -- "$ROOT/etc/t2fand.conf"; conf MODE=curve
 
+# ramp_target WANT LAST STEP
+expect "ramp: first pass, no limit"        0 '^1250$' -- fan_env ramp_target 1250 '' 100
+expect "ramp: speeding up is immediate"    0 '^6336$' -- fan_env ramp_target 6336 1250 100
+expect "ramp: slowing down, limited"       0 '^6236$' -- fan_env ramp_target 1250 6336 100
+expect "ramp: a small drop is taken whole" 0 '^1250$' -- fan_env ramp_target 1250 1300 100
+expect "ramp: step 0, no limit"            0 '^1250$' -- fan_env ramp_target 1250 6336 0
+
+conf MODE=curve INTERVAL=2 RAMP_DOWN=50
+mk_sys "$TEST_TMP/sys/macsmc" macsmc Y; echo 99000 > "$TEST_TMP/sys/macsmc/class/hwmon/hwmon0/temp2_input"
+expect "loop: hot, then cool: slows down 100 RPM per 2 s pass" 0 'slowing down by at most 50 RPM/s' \
+    'SEEN fan1_target=6000 pass=1' 'SEEN fan1_target=5900 pass=2' 'SEEN fan1_target=5800 pass=3' \
+    'SEEN fan2_target=5800 pass=3' -- with_env T_LOOP=3 T_TEMPS='20000 20000' fan_env main run
+mk_sys "$TEST_TMP/sys/macsmc" macsmc Y; echo 20000 > "$TEST_TMP/sys/macsmc/class/hwmon/hwmon0/temp2_input"
+expect "loop: cool, then hot: up at once" 0 'SEEN fan1_target=1200 pass=1' 'SEEN fan1_target=6000 pass=2' \
+    -- with_env T_LOOP=2 T_TEMPS='99000' fan_env main run
+mk_sys "$TEST_TMP/sys/macsmc" macsmc Y; echo 56000 > "$TEST_TMP/sys/macsmc/class/hwmon/hwmon0/temp2_input"
+expect "loop: 56/54 °C flapping (seen on real fans): 100 RPM swings, not 240" 0 'SEEN fan1_target=1440 pass=1' \
+    'SEEN fan1_target=1340 pass=2' 'SEEN fan1_target=1440 pass=3' 'SEEN fan1_target=1340 pass=4' \
+    -- with_env T_LOOP=4 T_TEMPS='54000 56000 54000' fan_env main run
+conf MODE=curve RAMP_DOWN=0
+mk_sys "$TEST_TMP/sys/macsmc" macsmc Y; echo 99000 > "$TEST_TMP/sys/macsmc/class/hwmon/hwmon0/temp2_input"
+expect "loop: RAMP_DOWN=0 follows the curve at once" 0 '!slowing down' 'SEEN fan1_target=6000 pass=1' \
+    'SEEN fan1_target=1200 pass=2' -- with_env T_LOOP=2 T_TEMPS='20000' fan_env main run
+[[ $(targets "$MS") == '0 0' ]] && ok "  ...on exit, targets back to 0 0" || bad "  ...on exit, targets are $(targets "$MS")"
+conf MODE=curve
+
 mk_sys "$TEST_TMP/sys/macsmc" macsmc Y
 echo '1200.000' > "$MS/fan1_min"; echo '6000.000' > "$MS/fan1_max"
 expect "min/max with decimals" 0 'SEEN fan1_target=3600' -- with_env T_LOOP=1 fan_env main run
@@ -279,7 +318,11 @@ want='disable --now -q t2fanrd.service|daemon-reload|enable -q t2-fan.service|re
 [[ $got == "$want" ]] && ok "  ...systemctl: disable t2fanrd, reload, enable, restart" || bad "  ...systemctl calls: $got"
 
 : > "$TEST_TMP/log/systemctl"
-expect "add with no --mode keeps curve" 0 '\(MODE=curve\)' -- with_env T_T2FANRD=disabled fan_env main add
+grep -qx 'RAMP_DOWN=50' "$ROOT/etc/t2-fan.conf" && ok "  ...config has RAMP_DOWN=50" || bad "  ...config lacks RAMP_DOWN=50"
+sed -i 's/^RAMP_DOWN=.*/RAMP_DOWN=120/' "$ROOT/etc/t2-fan.conf"
+expect "add with no --mode keeps curve" 0 '\(MODE=curve\)' '^slow-down limit: +120 RPM/s' \
+    -- with_env T_T2FANRD=disabled fan_env main add
+grep -qx 'RAMP_DOWN=120' "$ROOT/etc/t2-fan.conf" && ok "  ...and keeps RAMP_DOWN=120" || bad "  ...RAMP_DOWN not kept"
 [[ $(<"$ROOT/var/lib/t2-fan/t2fanrd-enabled") == enabled ]] && ok "  ...t2fanrd's first state kept" \
     || bad "  ...t2fanrd state overwritten"
 expect "add --mode smc" 0 '\(MODE=smc\)' 'removed .*modprobe.d/t2-fan.conf' -- with_env T_T2FANRD=disabled fan_env main add --mode smc

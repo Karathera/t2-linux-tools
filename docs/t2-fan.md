@@ -36,7 +36,7 @@ sudo ./t2-fan remove              # undo everything add did
 | Path | Purpose |
 |---|---|
 | `/usr/local/bin/t2-fan` | Copy of the script that the service runs |
-| `/etc/t2-fan.conf` | `MODE=smc` or `curve`, and `INTERVAL` (seconds between updates, 1–10) |
+| `/etc/t2-fan.conf` | `MODE=smc` or `curve`, `INTERVAL` (seconds between updates, 1–10), and `RAMP_DOWN` (how fast the fans may slow down in `curve` mode, RPM per second; default 50, 0 = no limit). `add` keeps the values already there |
 | `/etc/systemd/system/t2-fan.service` | The service. It `Conflicts=` with `t2fanrd.service` |
 | `/etc/modprobe.d/t2-fan.conf` | `curve` mode only: `options macsmc_hwmon fan_control=1` |
 | `/var/lib/t2-fan/` | Whether `t2fanrd.service` was enabled, so `remove` can restore it |
@@ -101,7 +101,8 @@ flowchart TD
     P --> T["read CPU package temp"]:::fn
     T -. "reads" .-> CT[("coretemp<br/>Package id 0")]:::file
     T --> C["curve_speed()<br/>clamped to fan min..max"]:::fn
-    C --> WR["write each fanN_target"]:::fn
+    C --> RD["ramp_target()<br/>up at once, down at most<br/>RAMP_DOWN × INTERVAL"]:::fn
+    RD --> WR["write each fanN_target"]:::fn
     WR -. "writes RPM" .-> FT[("macsmc hwmon<br/>fanN_target")]:::file
     WR --> PING[["systemd-notify WATCHDOG=1"]]:::ext
     PING --> SL["sleep INTERVAL"]:::fn
@@ -135,6 +136,8 @@ flowchart TD
   `fanN_min` (1250 / 1350 RPM on a MacBookPro16,2). That's faster than the SMC at idle:
   measured on that Mac, the SMC stops both fans (0 RPM, target 0) when the CPU is
   cool. The driver also rejects values outside `min..max`.
+- **The slow-down limit only adds speed.** A fan speeds up at once, and slows down by
+  at most `RAMP_DOWN` RPM per second, so it never runs slower than the plain curve.
 - **Every way out hands control back.** The loop's own `EXIT` trap writes `0`, and so
   does systemd's `ExecStopPost`. `ExecStopPost` runs after a normal stop, a crash, a
   `SIGKILL` and a watchdog kill.
@@ -199,6 +202,10 @@ What else it showed:
   them slowly.
 - **Around `low_temp` the curve changes the speed often.** At 54–56 °C the target
   switched between 1250 and 1504 RPM every few seconds. The SMC changes speed slowly.
+  `RAMP_DOWN` was added after this test to match that: replaying this log through it
+  (50 RPM/s), drops of 240 RPM became steps of 100 RPM, and the total speed change
+  over the run fell from about 17,500 to 7,900 RPM. The cost: after a load the fans
+  stay fast for longer (about 5400 RPM instead of 2500, 15 s after the load ended).
 - **One suspend, about 13 s long.** Longer sleeps weren't tried. `remove` wasn't run.
 
 ## Checking curve mode on your Mac

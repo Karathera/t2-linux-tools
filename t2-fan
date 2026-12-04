@@ -192,8 +192,15 @@ conf_interval() {
     printf '%s\n' "$i"
 }
 
+# RPM per second the fans may slow down in curve mode; 0 = no limit.
+conf_ramp_down() {
+    local r; r=$(conf_get RAMP_DOWN 50)
+    [[ $r =~ ^[0-9]{1,4}$ ]] || { warn "RAMP_DOWN=$r in $CONF is not 0-9999; using 50"; r=50; }
+    printf '%s\n' "$((10#$r))"
+}
+
 conf_body() {
-    local mode=$1 interval=$2
+    local mode=$1 interval=$2 ramp=$3
     cat <<EOF
 $MARKER
 # Who controls the fans. Change it with:  sudo t2-fan add --mode smc|curve
@@ -204,6 +211,10 @@ MODE=$mode
 
 # Seconds between fan updates in curve mode (1-10).
 INTERVAL=$interval
+
+# In curve mode, how fast the fans may slow down, in RPM per second
+# (0 = no limit). They always speed up at once.
+RAMP_DOWN=$ramp
 EOF
 }
 
@@ -246,6 +257,18 @@ curve_speed() {
         if (s < mn) s = mn; if (s > mx) s = mx
         print s
     }'
+}
+
+# The speed to set, given the curve's $1 and the last speed set $2 (empty on
+# the first pass): up at once, down by at most $3 RPM. Never below $1, so
+# the limit can only make the fans faster than the plain curve.
+ramp_target() {
+    local want=$1 last=$2 step=$3
+    if [[ -n $last ]] && ((step > 0 && last - step > want)); then
+        printf '%s\n' "$((last - step))"
+    else
+        printf '%s\n' "$want"
+    fi
 }
 
 # ------------------------------------------------------------- fan control
@@ -291,9 +314,9 @@ wait_for_driver() {
 }
 
 curve_loop() {
-    local dir=$1 interval=$2 t n target
+    local dir=$1 interval=$2 ramp=$3 t n target
     local -a fans
-    local -A min max low high shape full
+    local -A min max low high shape full last
 
     mapfile -t fans < <(fan_numbers "$dir")
     ((${#fans[@]})) || { warn "no fans found in $dir"; return 1; }
@@ -303,6 +326,7 @@ curve_loop() {
         read -r low[$n] high[$n] shape[$n] full[$n] < <(curve_settings "$n")
         info "fan $n: ${low[$n]}-${high[$n]} °C ${shape[$n]}, ${min[$n]}-${max[$n]} RPM"
     done
+    if ((ramp)); then info "slowing down by at most $ramp RPM/s"; fi
 
     # Any way out of this function hands the fans back, before systemd's
     # ExecStopPost does it again.
@@ -315,11 +339,13 @@ curve_loop() {
         t=$(cpu_temp) && [[ $t =~ ^[0-9]+$ ]] || { warn "cannot read CPU temperature"; return 1; }
         for n in "${fans[@]}"; do
             target=$(curve_speed "$t" "${low[$n]}" "${high[$n]}" "${shape[$n]}" "${full[$n]}" "${min[$n]}" "${max[$n]}")
+            target=$(ramp_target "$target" "${last[$n]:-}" $((ramp * interval)))
             # Rewritten every pass. The driver caches manual mode, so this
             # may not regain a fan the SMC took back on its own; a tested
             # suspend kept control anyway (docs/t2-fan.md).
             echo "$target" >"$dir/fan${n}_target" \
                 || { warn "fan $n: write of $target RPM refused"; return 1; }
+            last[$n]=$target
         done
         notify WATCHDOG=1
         sleep "$interval"
@@ -330,8 +356,8 @@ curve_loop() {
 
 cmd_run() {  # the service's main process
     need_root run
-    local mode interval drv dir
-    mode=$(conf_mode); interval=$(conf_interval)
+    local mode interval ramp drv dir
+    mode=$(conf_mode); interval=$(conf_interval); ramp=$(conf_ramp_down)
     notify --ready
     drv=$(wait_for_driver)
     info "SMC driver: $drv, mode: $mode"
@@ -356,7 +382,7 @@ cmd_run() {  # the service's main process
         echo Y >"$PARAM" 2>/dev/null || { warn "cannot enable macsmc_hwmon fan_control"; exit 1; }
         info "enabled macsmc_hwmon fan_control (taints the kernel)"
     fi
-    curve_loop "$dir" "$interval"
+    curve_loop "$dir" "$interval" "$ramp"
 }
 
 cmd_restore_auto() {  # systemd's ExecStopPost
@@ -391,7 +417,7 @@ EOF
 }
 
 cmd_add() {
-    local mode='' force=0 interval
+    local mode='' force=0 interval ramp
     while (($#)); do
         case $1 in
             --mode) [[ ${2:-} == smc || ${2:-} == curve ]] || die "--mode needs smc or curve"
@@ -407,11 +433,11 @@ cmd_add() {
     is_t2 || ((force)) || die "no Apple T2 controller (106b:1801) found; use --force to continue anyway"
 
     [[ -n $mode ]] || mode=$(conf_mode)
-    interval=$(conf_interval)
+    interval=$(conf_interval); ramp=$(conf_ramp_down)
 
     write_owned "$BIN" "$(cat "${BASH_SOURCE[0]}")" 755
     info "installed $BIN"
-    write_owned "$CONF" "$(conf_body "$mode" "$interval")"
+    write_owned "$CONF" "$(conf_body "$mode" "$interval" "$ramp")"
     info "wrote $CONF (MODE=$mode)"
     if [[ $mode == curve ]]; then
         write_owned "$MODPROBE_FILE" "$(printf '%s\n%s\n%s' "$MARKER" \
@@ -478,6 +504,9 @@ cmd_status() {
     drv=$(detect_driver)
     printf 'SMC driver:      %s\n' "$( [[ $drv == none ]] && paint warn none || echo "$drv")"
     printf 'mode (config):   %s\n' "$( [[ -r $CONF ]] && conf_mode || paint warn "not installed ($CONF missing)")"
+    if [[ -r $CONF && $(conf_mode 2>/dev/null) == curve ]]; then
+        printf 'slow-down limit: %s\n' "$(r=$(conf_ramp_down); ((r)) && echo "$r RPM/s" || echo none)"
+    fi
     printf 't2-fan.service:  %s\n' "$(unit_state "$UNIT_NAME")"
     printf 't2fanrd.service: %s\n' "$(unit_state t2fanrd.service)"
     if [[ $drv == macsmc ]]; then
