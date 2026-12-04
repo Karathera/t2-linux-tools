@@ -4,8 +4,8 @@
 # on T2 Macs running Arch Linux.
 #
 #   t2-bcm-hook add    [--all | --chip N ...] [--all-boards] [--with-modules] [--no-rebuild] [--force]
-#                      [--source auto|recovery|submodule|repo] [--macos sonoma|ventura|monterey]
-#                      [--image PATH]
+#                      [--source auto|recovery|efi|submodule|repo] [--macos sonoma|ventura|monterey]
+#                      [--image PATH] [--archive PATH]
 #   t2-bcm-hook remove [--no-rebuild]
 #   t2-bcm-hook status
 #
@@ -22,6 +22,10 @@
 #              macOS left. Needs an internet connection and ~1 GiB in /var/tmp.
 #              With --image PATH, uses a BaseSystem.dmg + .chunklist downloaded
 #              elsewhere (PATH is the .dmg or its folder) and needs no network
+#   efi        for Macs that still have macOS: package the firmware that
+#              t2linux's firmware.sh copy_to_efi, run on macOS, saved as
+#              firmware-raw.tar.gz on the EFI partition. Found on any mounted
+#              EFI partition, or give it (or its folder) with --archive PATH
 #   submodule  build modules/apple-bcm-firmware's PKGBUILD (its download
 #              URLs may be gone)
 #   repo       pacman -S from a configured repository (arch-mact2)
@@ -425,8 +429,7 @@ except Exception as e:
 build_recovery_pkg() {
     local macos=$1 force=$2 image=$3; shift 3
     local -a chips=("$@")
-    local user tmp dmg cnk root fw ver c n prefix re label
-    local -a dropped
+    local user tmp dmg cnk root fw ver label
     [[ -f $MACRECOVERY && -f $RENAME_FW ]] || die "vendor/ files are missing next to this script; re-clone the repository"
     user=$(build_user) || exit 1
 
@@ -481,13 +484,30 @@ build_recovery_pkg() {
         || die "could not read the macOS version from the image"
     info "the image is macOS $ver"
 
+    pkg_from_firmware "$user" "$tmp" "$fw" "$ver" recovery "macOS $ver's Recovery image" \
+        "the macOS $ver ($label) Recovery image" "try another --macos" "$force" ${chips[@]+"${chips[@]}"}
+    rm -rf -- "$tmp"
+    trap - EXIT
+}
+
+# Turn a macOS firmware folder into the package and install it, after
+# checking it has what this Mac and the installed package need. Shared by
+# --source recovery and --source efi. Arguments: user, work dir, firmware
+# folder, pkgver, --source name, what it came from (for messages), the same
+# for the package description, a hint for "no firmware" errors (may be
+# empty), force, then the chips.
+pkg_from_firmware() {
+    local user=$1 tmp=$2 fw=$3 ver=$4 src=$5 what=$6 desc=$7 hint=$8 force=$9; shift 9
+    local -a chips=("$@") dropped
+    local c n prefix re
+
     sudo -u "$user" python3 -I -B "$RENAME_FW" "$fw" "$tmp/firmware.tar" \
         || die "renaming the firmware failed; see the output above"
 
     for c in "${chips[@]}"; do
         n=$(tar -tf "$tmp/firmware.tar" | grep -c "^brcmfmac$c" || true)
-        ((n > 0)) || die "macOS $ver's Recovery image has no Wi-Fi firmware for BCM$c; try another --macos"
-        info "BCM$c: $n Wi-Fi firmware files in macOS $ver"
+        ((n > 0)) || die "$what has no Wi-Fi firmware for BCM$c${hint:+; $hint}"
+        info "BCM$c: $n Wi-Fi firmware files in $what"
     done
 
     # Check only the files this Mac's Wi-Fi can load, when that's known and
@@ -495,8 +515,8 @@ build_recovery_pkg() {
     prefix=$(wifi_fw_prefix)
     if [[ -n $prefix ]] && { ((${#chips[@]} == 0)) || [[ ${chips[*]} == "${prefix:8:4}" ]]; }; then
         n=$(tar -tf "$tmp/firmware.tar" | grep -cF "$prefix" || true)
-        ((n > 0)) || die "macOS $ver's Recovery image has no firmware for this Mac's Wi-Fi board ($prefix*); try another --macos"
-        info "this Mac's Wi-Fi loads $prefix*: $n files in macOS $ver"
+        ((n > 0)) || die "$what has no firmware for this Mac's Wi-Fi board ($prefix*)${hint:+; $hint}"
+        info "this Mac's Wi-Fi loads $prefix*: $n files in $what"
         re="^${prefix//./\\.}"
     elif ((${#chips[@]})); then
         if [[ -n $prefix ]]; then
@@ -514,36 +534,91 @@ build_recovery_pkg() {
     dropped=()
     [[ -n $re ]] && mapfile -t dropped < <(fw_dropped "$tmp/firmware.tar" "$re")
     if ((${#dropped[@]})); then
-        warn "the installed $(pacman -Q "$PKG") has ${#dropped[@]} file(s) for this Mac that macOS $ver doesn't:"
+        warn "the installed $(pacman -Q "$PKG") has ${#dropped[@]} file(s) for this Mac that $what doesn't:"
         printf '    %s\n' "${dropped[@]}" >&2
-        ((force)) || die "not replacing it, so Wi-Fi keeps working; add --force to replace it anyway, or try another --macos"
+        ((force)) || die "not replacing it, so Wi-Fi keeps working; add --force to replace it anyway${hint:+, or $hint}"
         warn "replacing it anyway because of --force"
     fi
 
     install -d -o "$user" "$tmp/pkg"
     sudo -u "$user" mv "$tmp/firmware.tar" "$tmp/pkg/firmware.tar"
-    recovery_pkgbuild "$ver" "$label" "$(sha256sum "$tmp/pkg/firmware.tar" | cut -d' ' -f1)" \
+    local_pkgbuild "$src" "$ver" "$desc" "$(sha256sum "$tmp/pkg/firmware.tar" | cut -d' ' -f1)" \
         | sudo -u "$user" tee "$tmp/pkg/PKGBUILD" >/dev/null
-    # No --needed: an explicit --source recovery replaces whatever is installed.
+    # No --needed: an explicit --source replaces whatever is installed.
     makepkg_install "$user" "$tmp/pkg"
+}
+
+# Every firmware-raw.tar.gz (firmware.sh's copy_to_efi archive) at the top of
+# a mounted FAT file system, which is where copy_to_efi puts it.
+efi_archives() {
+    local t
+    while read -r t; do
+        t=$(printf '%b' "$t")   # findmnt -r writes a space as \x20
+        [[ -f $t/firmware-raw.tar.gz ]] && printf '%s\n' "$t/firmware-raw.tar.gz"
+    done < <(findmnt -rn -t vfat -o TARGET 2>/dev/null)
+    return 0
+}
+
+# For Macs that still have macOS: firmware.sh's copy_to_efi, run on macOS,
+# saves /usr/share/firmware as firmware-raw.tar.gz on the EFI partition.
+# This packages that copy. $2 is the archive (or its folder) if given,
+# otherwise it's looked for on the mounted EFI partitions.
+build_efi_pkg() {
+    local force=$1 archive=$2 given=$2; shift 2
+    local -a chips=("$@") found
+    local user tmp ver day
+    [[ -f $RENAME_FW ]] || die "vendor/ files are missing next to this script; re-clone the repository"
+    user=$(build_user) || exit 1
+
+    if [[ -n $archive ]]; then
+        archive=$(readlink -f -- "$archive")
+        [[ -d $archive ]] && archive=$archive/firmware-raw.tar.gz
+        [[ -f $archive ]] || die "no firmware-raw.tar.gz at $given"
+    else
+        mapfile -t found < <(efi_archives)
+        case ${#found[@]} in
+            0) die "no firmware-raw.tar.gz on a mounted EFI partition. Run firmware.sh's copy_to_efi on macOS first; if it's on a partition that isn't mounted, mount it, or give its path with --archive" ;;
+            1) archive=${found[0]} ;;
+            *) die "more than one firmware-raw.tar.gz: ${found[*]}; pick one with --archive" ;;
+        esac
+    fi
+    sudo -u "$user" test -r "$archive" || die "$user can't read $archive"
+    day=$(date -r "$archive" +%F)
+    info "getting $PKG from $archive (copied from macOS on $day)"
+    pacman -S --needed --asdeps python base-devel || die "could not install python and base-devel"
+
+    tmp=$(sudo -u "$user" mktemp -d -p "$WORK_PARENT" t2-bcm-efi.XXXXXX)
+    # shellcheck disable=SC2064  # expand $tmp now, it's local
+    trap "rm -rf -- '$tmp'" EXIT
+    # As the user, not root, so a bad archive can't write outside $tmp; GNU
+    # tar also drops a leading / and skips names containing "..".
+    sudo -u "$user" mkdir "$tmp/x"
+    sudo -u "$user" tar -xf "$archive" --no-same-owner --no-same-permissions -C "$tmp/x" \
+        || die "could not unpack $archive"
+
+    # The archive holds no macOS version, so the package version is its date
+    # (2026.12.03), which also sorts above the repository's 14.0.
+    ver=${day//-/.}
+    pkg_from_firmware "$user" "$tmp" "$tmp/x" "$ver" efi "the EFI copy" \
+        "macOS's own firmware, copied to the EFI partition on $day" "" "$force" ${chips[@]+"${chips[@]}"}
     rm -rf -- "$tmp"
     trap - EXIT
 }
 
-recovery_pkgbuild() {
+local_pkgbuild() {
     cat <<EOF
-# Generated by t2-bcm-hook --source recovery. The firmware is Apple's and
+# Generated by t2-bcm-hook --source $1. The firmware is Apple's and
 # isn't redistributable: keep this package to yourself.
 pkgname=$PKG
-pkgver=$1
+pkgver=$2
 pkgrel=1
-pkgdesc="Wi-Fi and Bluetooth firmware for T2 Macs, from the macOS $1 ($2) Recovery image"
+pkgdesc="Wi-Fi and Bluetooth firmware for T2 Macs, from $3"
 arch=(any)
 license=(LicenseRef-Apple-proprietary)
 replaces=(apple-bcm-wifi-firmware)
 source=(firmware.tar)
 noextract=(firmware.tar)
-sha256sums=($3)
+sha256sums=($4)
 
 package() {
     install -d "\$pkgdir/usr/lib/firmware/brcm"
@@ -553,7 +628,7 @@ EOF
 }
 
 cmd_add() {
-    local all=0 all_boards=0 modules=0 do_rebuild=1 force=0 source=auto macos= image= prefix=
+    local all=0 all_boards=0 modules=0 do_rebuild=1 force=0 source=auto macos= image= archive= prefix=
     local -a chips=()
     while (($#)); do
         case $1 in
@@ -564,14 +639,16 @@ cmd_add() {
             --with-modules) modules=1 ;;
             --no-rebuild) do_rebuild=0 ;;
             --force) force=1 ;;
-            --source) [[ ${2:-} =~ ^(auto|recovery|submodule|repo)$ ]] \
-                          || die "--source needs auto, recovery, submodule or repo"
+            --source) [[ ${2:-} =~ ^(auto|recovery|efi|submodule|repo)$ ]] \
+                          || die "--source needs auto, recovery, efi, submodule or repo"
                       source=$2; shift ;;
             --macos) case ${2:-} in monterey|ventura|sonoma) macos=$2 ;;
                          *) die "--macos needs sonoma, ventura or monterey" ;; esac
                      shift ;;
             --image) [[ -n ${2:-} ]] || die "--image needs a path to BaseSystem.dmg or its folder"
                      image=$2; shift ;;
+            --archive) [[ -n ${2:-} ]] || die "--archive needs a path to firmware-raw.tar.gz or its folder"
+                       archive=$2; shift ;;
             -h|--help) usage ;;
             *) die "unknown option for add: $1" ;;
         esac
@@ -590,6 +667,7 @@ cmd_add() {
     [[ -z $macos || $source == recovery ]] || die "--macos only applies to --source recovery"
     [[ -z $image || $source == recovery ]] || die "--image only applies to --source recovery"
     [[ -z $image || -z $macos ]] || die "--macos doesn't apply with --image: the version comes from the image"
+    [[ -z $archive || $source == efi ]] || die "--archive only applies to --source efi"
 
     if ((all)); then
         chips=()
@@ -605,6 +683,7 @@ cmd_add() {
     case $source in
         auto)      pacman -Q "$PKG" &>/dev/null || install_firmware_pkg ;;
         recovery)  build_recovery_pkg "${macos:-sonoma}" "$force" "$image" ${chips[@]+"${chips[@]}"} ;;
+        efi)       build_efi_pkg "$force" "$archive" ${chips[@]+"${chips[@]}"} ;;
         submodule) fw_src_present || die "$FW_SRC_DIR is not checked out; run 'git submodule update --init'"
                    build_firmware_pkg ;;
         repo)      pacman -S --needed "$PKG" || die "could not install $PKG from the configured repositories" ;;
@@ -679,6 +758,14 @@ cmd_status() {
         printf 'from Recovery:   %s\n' "$(paint ok 'ready (add --source recovery)')"
     else
         printf 'from Recovery:   %s\n' "$(paint bad 'vendor/ files missing; re-clone the repository')"
+    fi
+    c=$(efi_archives | paste -sd' ' -)
+    if [[ -n $c ]]; then
+        printf 'from EFI copy:   %s\n' "$(paint ok "$c (add --source efi)")"
+    elif [[ $EUID -eq 0 ]]; then
+        printf 'from EFI copy:   %s\n' "$(paint warn 'none on a mounted EFI partition (needs firmware.sh copy_to_efi on macOS)')"
+    else
+        printf 'from EFI copy:   %s\n' "$(paint warn 'none found; run with sudo if the EFI partition is root-only')"
     fi
     if fw_src_present; then
         printf 'from submodule:  %s\n' "$(paint warn 'checked out (add --source submodule); its download URLs may be gone')"

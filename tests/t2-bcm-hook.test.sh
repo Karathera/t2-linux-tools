@@ -84,6 +84,54 @@ expect "nothing installed: no comparison" 0 '!file\(s\) for this Mac' 'installed
 leftover=$(find "$TEST_TMP/work" -mindepth 1 -maxdepth 1 | wc -l)
 ((leftover == 0)) && ok "temp folders cleaned up" || bad "temp folders left in work/: $leftover"
 
+section "--source efi (macOS's copy on the EFI partition, faked firmware)"
+expect "--archive needs --source efi" 1 '--archive only applies to --source efi' -- hook_env main add --archive /x
+expect "--archive needs a path"       1 '--archive needs a path' -- hook_env main add --source efi --archive
+# copy_to_efi's archive: a gzipped tar of macOS's /usr/share/firmware. With
+# T_FAKE_IMAGE the rename step is faked, so what's inside doesn't matter;
+# tar and makepkg are real.
+E=$TEST_TMP/esp
+mkdir -p "$E/one" "$E/two words" "$E/empty" "$TEST_TMP/rawfw/wifi"
+: > "$TEST_TMP/rawfw/wifi/placeholder"
+tar -czf "$E/one/firmware-raw.tar.gz" -C "$TEST_TMP/rawfw" .
+cp "$E/one/firmware-raw.tar.gz" "$E/two words/"
+touch -d 2025-06-01 "$E/one/firmware-raw.tar.gz" "$E/two words/firmware-raw.tar.gz"
+expect "finds it on mounted FAT file systems, a space in the path too" 0 \
+    "^$E/one/firmware-raw.tar.gz\$" "^$E/two words/firmware-raw.tar.gz\$" '!empty' \
+    -- with_env T_VFAT="$E/empty:$E/one:$E/two words" hook_env efi_archives
+expect "none found: says how to make one" 1 'copy_to_efi on macOS first' 'with --archive' \
+    -- with_env T_VFAT="$E/empty" hook_env build_efi_pkg 0 "" 4364
+expect "two found: asks which" 1 'more than one firmware-raw.tar.gz' 'pick one with --archive' \
+    -- with_env T_VFAT="$E/one:$E/two words" hook_env build_efi_pkg 0 "" 4364
+expect "--archive where there's none" 1 'no firmware-raw.tar.gz at' -- hook_env build_efi_pkg 0 "$E/empty" 4364
+F=(with_env P_INSTALLED=1 T_FAKE_IMAGE=1 T_DMESG=brcmfmac4364b3-pcie T_BOARDS=trinidad)
+expect "found on the EFI partition: checks, builds, installs" 0 'copied from macOS on 2025-06-01' \
+    'loads brcmfmac4364b3-pcie.apple,trinidad\*: 5 files in the EFI copy' \
+    'installed apple-bcm-firmware-2025.06.01-1-any' \
+    -- "${F[@]}" T_DROP='4364b3-pcie.apple,sid|4364b2' T_VFAT="$E/empty:$E/one" hook_env build_efi_pkg 0 "" 4364
+pkg=$(find "$TEST_TMP/log" -name 'apple-bcm-firmware-2025.06.01-1-any.pkg.tar.*' | head -1)
+[[ -n $pkg ]] && bsdtar -xOf "$pkg" .PKGINFO | grep -q '^pkgdesc = .*copied to the EFI partition on 2025-06-01' \
+    && ok "  ...the package says where it came from" || bad "  ...no package, or a wrong description"
+expect "--archive with its folder" 0 'installed apple-bcm-firmware-2025.06.01' \
+    -- "${F[@]}" T_DROP='4364b2' hook_env build_efi_pkg 0 "$E/two words" 4364
+expect "lacks a file this Mac loads: stops" 1 '1 file\(s\) for this Mac that the EFI copy' \
+    'replace it anyway$' -- "${F[@]}" T_DROP='trinidad-HRPN-u' hook_env build_efi_pkg 0 "$E/one" 4364
+expect "add --source efi runs it" 0 'installed apple-bcm-firmware-2025.06.01' 'WRITE /etc/initcpio' \
+    -- "${F[@]}" T_DROP='4364b2' T_VFAT="$E/one" hook_env main add --source efi
+# A hostile archive: names that climb out of the folder it's unpacked into.
+mkdir -p "$E/evil"
+"$REAL_PYTHON" -I -c 'import io, sys, tarfile
+t = tarfile.open(sys.argv[1], "w:gz")
+for name in ("../../escaped", "/abs-escaped", "wifi/ok"):
+    i = tarfile.TarInfo(name); i.size = 1; t.addfile(i, io.BytesIO(b"x"))
+t.close()' "$E/evil/firmware-raw.tar.gz"
+with_env T_FAKE_IMAGE=1 hook_env build_efi_pkg 0 "$E/evil" 4364 >/dev/null 2>&1
+[[ -z $(find "$TEST_TMP" /abs-escaped -maxdepth 3 -name '*escaped' 2>/dev/null) ]] \
+    && ok "an archive with ../ and / names writes nothing outside its folder" \
+    || bad "an archive wrote outside its folder: $(find "$TEST_TMP" -maxdepth 3 -name '*escaped')"
+leftover=$(find "$TEST_TMP/work" -mindepth 1 -maxdepth 1 | wc -l)
+((leftover == 0)) && ok "temp folders cleaned up" || bad "temp folders left in work/: $leftover"
+
 section "the mkinitcpio hook (real mkinitcpio builds)"
 own=$(find /usr/lib/firmware/brcm -maxdepth 1 -name "$P*" 2>/dev/null | wc -l)
 if ! command -v mkinitcpio >/dev/null || ! command -v lsinitcpio >/dev/null; then
@@ -117,13 +165,28 @@ else
         -- with_env T_DMESG=brcmfmac4364b3-pcie T_BOARDS=trinidad hook_env build_recovery_pkg sonoma 0 "$IMG" 4364
     pkg=$(find "$TEST_TMP/log" -name 'apple-bcm-firmware-1*.pkg.tar.zst' | head -1)
     if [[ -n $pkg ]]; then
-        n=$(bsdtar -tf "$pkg" | grep -c '^usr/lib/firmware/brcm/.')
+        n=$(bsdtar -tf "$pkg" | grep -c '^usr/lib/firmware/brcm/.'); rec_n=$n
         ((n > 0)) && ok "  ...package has $n firmware files" || bad "  ...package is empty"
     else
         bad "  ...no package was built"
     fi
     [[ $(stat -c '%s %Y' "$IMG/BaseSystem.dmg" "$IMG/BaseSystem.chunklist") == "$before" ]] \
         && ok "  ...the image was left as it was" || bad "  ...the image changed"
+
+    # --source efi with real Apple files: copy_to_efi's archive, made the way
+    # firmware.sh makes it on macOS, from the Recovery image's firmware folder.
+    root=$("$REAL_7Z" l -ba -slt "$IMG/BaseSystem.dmg" | sed -n 's#^Path = \([^/]*\)/usr/share/firmware$#\1#p' | head -1)
+    "$REAL_7Z" x -y -bso0 -bsp0 -o"$TEST_TMP/macos" "$IMG/BaseSystem.dmg" "$root/usr/share/firmware"
+    mkdir -p "$TEST_TMP/realesp"
+    tar -czf "$TEST_TMP/realesp/firmware-raw.tar.gz" -C "$TEST_TMP/macos/$root/usr/share/firmware" .
+    today=$(date +%Y.%m.%d)
+    expect "--source efi with real Apple files builds the package" 0 \
+        "loads brcmfmac4364b3-pcie.apple,trinidad\*: 5 files in the EFI copy" "installed apple-bcm-firmware-$today-1" \
+        -- with_env T_VFAT="$TEST_TMP/realesp" T_DMESG=brcmfmac4364b3-pcie T_BOARDS=trinidad hook_env build_efi_pkg 0 "" 4364
+    pkg=$(find "$TEST_TMP/log" -name "apple-bcm-firmware-$today-1-any.pkg.tar.*" | head -1)
+    n=$( [[ -n $pkg ]] && bsdtar -tf "$pkg" | grep -c '^usr/lib/firmware/brcm/.' || echo 0)
+    [[ $n -gt 0 && $n == "${rec_n:-}" ]] && ok "  ...the same $n files as the Recovery route" \
+        || bad "  ...$n files; the Recovery route gave ${rec_n:-none}"
 
     v() { hook_env verify_recovery_image "$USER" "$1/BaseSystem.dmg" "$1/BaseSystem.chunklist"; }
     mkdir -p "$TEST_TMP/img"/{sig,chunk,short,nocnk}
@@ -150,7 +213,7 @@ else
 fi
 
 section "status (reads this system, changes nothing)"
-expect "status runs without root" 0 '^T2 controller:' '^hook file:' '^from Recovery:' -- "$H" status
+expect "status runs without root" 0 '^T2 controller:' '^hook file:' '^from Recovery:' '^from EFI copy:' -- "$H" status
 
 section "repository hygiene"
 [[ -z $(find "$REPO/vendor" -name __pycache__ -o -name '*.pyc') ]] && ok "no __pycache__ in vendor/" \
