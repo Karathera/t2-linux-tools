@@ -9,6 +9,7 @@ initramfs images afterwards.
 ```bash
 sudo ./t2-bcm-hook add       # install + enable the hook, rebuild initramfs
 sudo ./t2-bcm-hook add --source recovery   # no macOS left: get the firmware from Apple first
+sudo ./t2-bcm-hook add --source efi        # macOS still there: use its copy on the EFI partition
 sudo ./t2-bcm-hook remove    # disable + delete the hook, rebuild initramfs
 ./t2-bcm-hook status         # show what is installed (no root needed)
 ```
@@ -28,7 +29,7 @@ sudo ./t2-bcm-hook remove    # disable + delete the hook, rebuild initramfs
 | **Wi‑Fi chips** | Every chip in `apple-bcm-firmware`: BCM4355, 4364, 4377, 4378, 4387 |
 | **Bluetooth chips** | BCM4377, 4378, 4387, 4388 (`hci_bcm4377` driver) |
 | **Kernels / presets** | Every mkinitcpio preset, rebuilt together with `mkinitcpio -P` (UKIs built by presets included) |
-| **Package source** | By default, only if `apple-bcm-firmware` is missing: a configured repository that has it (such as `arch-mact2`). If none does, `add` stops, changes nothing, and suggests `--source recovery`, which builds it from a macOS Recovery image downloaded from Apple. The submodule's PKGBUILD is used only with `--source submodule`. See [No macOS left](#no-macos-left-firmware-from-apples-recovery-image) and [Building from the submodule](#building-from-the-submodule) |
+| **Package source** | By default, only if `apple-bcm-firmware` is missing: a configured repository that has it (such as `arch-mact2`). If none does, `add` stops, changes nothing, and suggests `--source recovery`, which builds it from a macOS Recovery image downloaded from Apple. On a Mac that still has macOS, `--source efi` builds it from macOS's own firmware, copied to the EFI partition by t2linux's firmware.sh. The submodule's PKGBUILD is used only with `--source submodule`. See [No macOS left](#no-macos-left-firmware-from-apples-recovery-image), [macOS still installed](#macos-still-installed-firmware-from-its-efi-copy) and [Building from the submodule](#building-from-the-submodule) |
 | **Broken `MODULES` entries** | Before rebuilding, checks every `MODULES` entry against every installed kernel and names the config file that lists any missing one. Suggests the new name for known renames (`apple-bce` → `t2bce_core` in kernel 7.3) |
 | **Firmware updates** | Handled automatically: mkinitcpio's own pacman hook rebuilds whenever `usr/lib/firmware/*` changes |
 
@@ -41,9 +42,11 @@ sudo ./t2-bcm-hook remove    # disable + delete the hook, rebuild initramfs
 | `add` | `--chip N` | Includes firmware for chip `N` (e.g. `4364`). Can be repeated |
 | `add` | `--all` | Includes firmware for every chip |
 | `add` | `--with-modules` | Also puts the Wi‑Fi driver (`brcmfmac`, `brcmfmac_wcc`) in the initramfs. Adds the Bluetooth driver `hci_bcm4377` only when a selected chip uses it (4377, 4378, 4387, 4388, or `--all`), because it also pulls in firmware for every one of those chips |
-| `add` | `--force` | Continues even when no T2 controller is found. With `--source recovery`, also replaces an installed package that has files your Mac's Wi‑Fi loads and the new one lacks |
+| `add` | `--force` | Continues even when no T2 controller is found. With `--source recovery` or `efi`, also replaces an installed package that has files your Mac's Wi‑Fi loads and the new one lacks |
 | `add` | `--source auto` | Default. Installs the package only if it's missing, from a configured repository. If no repository has it, stops without changing anything and suggests `--source recovery` |
 | `add` | `--source recovery` | Gets the firmware from a macOS Recovery image on Apple's servers and installs it as a local package, even if one is installed. Needs internet and about 1 GiB free in `/var/tmp` |
+| `add` | `--source efi` | For Macs that still have macOS: builds the package from `firmware-raw.tar.gz`, which t2linux's firmware.sh (`copy_to_efi`, run on macOS) saves on the EFI partition. Looks on every mounted EFI partition. No network needed. See [macOS still installed](#macos-still-installed-firmware-from-its-efi-copy) |
+| `add` | `--archive PATH` | With `--source efi`: use this `firmware-raw.tar.gz`, or the folder it's in, instead of looking for it |
 | `add` | `--source submodule` / `repo` | Builds the submodule's PKGBUILD (its downloads may be gone), or runs `pacman -S`, even if the package is installed |
 | `add` | `--macos sonoma` / `ventura` / `monterey` | Which Recovery image `--source recovery` downloads. Default `sonoma` |
 | `add` | `--image PATH` | With `--source recovery`: use a `BaseSystem.dmg` downloaded on another computer instead of downloading. `PATH` is the `.dmg` or its folder; its `.chunklist` must be next to it. No network needed. See [No network on the Mac](#no-network-on-the-mac-an-image-from-another-computer) |
@@ -100,10 +103,12 @@ flowchart TD
     SI -- "none has it" --> E7{{"stop, nothing changed:<br/>suggests --source recovery"}}:::err
     S -- "submodule" --> MP[["makepkg as SUDO_USER<br/>in a temp copy"]]:::ext
     S -- "repo" --> PI[["pacman -S --needed apple-bcm-firmware"]]:::ext
-    S -- "recovery" --> REC["build_recovery_pkg()<br/>(next diagram)"]:::fn
+    S -- "recovery" --> REC["build_recovery_pkg()<br/>(see No macOS left)"]:::fn
+    S -- "efi" --> EFI["build_efi_pkg()<br/>(see macOS still installed)"]:::fn
     MP -- fails --> E6{{"error: makepkg failed,<br/>suggests --source recovery"}}:::err
     MP -- ok --> PU[["pacman -U built package"]]:::ext
     REC --> PU
+    EFI --> PU
     PI -- fails --> E4{{"error: could not install<br/>from that repository"}}:::err
     PI -- ok --> W
     PU --> W["write_owned() ×2"]:::fn
@@ -233,6 +238,7 @@ flowchart LR
     A --> P[["pacman -Q apple-bcm-firmware"]]:::ext
     A --> SI[["pacman -Si apple-bcm-firmware<br/>(which repository has it)"]]:::ext
     A -. "vendor/ present?" .-> V[("vendor/ and<br/>modules/apple-bcm-firmware")]:::file
+    A --> FM[["findmnt -t vfat<br/>(firmware-raw.tar.gz there?)"]]:::ext
     A --> D["detect_chips()"]:::fn --> L[["lspci -d 14e4:"]]:::ext
     A --> O["owned()"]:::fn
     O -. "reads" .-> F1[("install/apple-bcm-firmware")]:::file
@@ -278,7 +284,8 @@ The firmware ships with macOS, in `/usr/share/firmware`. Once macOS is deleted, 
 usual ways to copy it over no longer work: t2linux's `firmware.sh copy_to_efi` runs
 on macOS, and its `get_from_efi` needs that earlier copy. Apple's macOS Recovery
 images contain the same folder, and anyone can download them from Apple, so
-`--source recovery` gets the firmware from there:
+`--source recovery` gets the firmware from there. (If macOS is still installed, see
+[macOS still installed](#macos-still-installed-firmware-from-its-efi-copy) instead.)
 
 ```bash
 sudo ./t2-bcm-hook add --source recovery --with-modules
@@ -311,7 +318,7 @@ flowchart TD
     CH -- no --> E3{{"error: try another --macos"}}:::err
     CH -- yes --> DR{"would replacing the installed package<br/>drop files this Mac's Wi-Fi loads?"}:::check
     DR -- "yes, without --force" --> E4{{"error: lists the files,<br/>keeps the installed package"}}:::err
-    DR -- "no, or --force" --> PB["recovery_pkgbuild()"]:::fn
+    DR -- "no, or --force" --> PB["local_pkgbuild()"]:::fn
     PB -. "writes" .-> PKB[("PKGBUILD<br/>pkgver = macOS version")]:::file
     PB --> MP[["makepkg (as SUDO_USER)"]]:::ext
     MP --> PU[["pacman -U (root)"]]:::ext
@@ -416,6 +423,85 @@ board file missing, board unknown, two boards, `--all`, `--chip` for other chips
 `--force`. Monterey and Ventura
 weren't tried. The package isn't redistributable: it contains Apple's firmware.
 
+## macOS still installed: firmware from its EFI copy
+
+On a Mac that still has macOS, the best firmware is macOS's own: it's the version
+Apple ships for that Mac. t2linux's
+[firmware.sh](https://wiki.t2linux.org/tools/firmware.sh) can copy it across, and
+`--source efi` turns that copy into a package:
+
+1. **On macOS:** run firmware.sh and choose option 1, *Copy the firmware to the EFI
+   partition* (`copy_to_efi`). It saves `/usr/share/firmware` as
+   `firmware-raw.tar.gz` on the EFI partition.
+2. **On Linux:**
+
+   ```bash
+   sudo ./t2-bcm-hook add --source efi --with-modules
+   ```
+
+   It looks for `firmware-raw.tar.gz` on every mounted EFI partition. If the one
+   firmware.sh wrote to isn't mounted, mount it first, or point `--archive` at the
+   file or its folder (a USB stick works too). Run it with `sudo` from your own
+   account: everything except the pacman steps runs as that account.
+
+```mermaid
+flowchart TD
+    MAC(["on macOS: firmware.sh<br/>option 1, copy_to_efi"]):::cmd -. "writes" .-> ARC[("EFI partition:<br/>firmware-raw.tar.gz")]:::file
+    A(["add --source efi"]):::cmd --> U{"run with sudo from<br/>a normal account?"}:::check
+    U -- no --> E1{{"error: needs SUDO_USER"}}:::err
+    U -- yes --> G{"--archive PATH?"}:::check
+    G -- no --> FM[["findmnt -t vfat:<br/>look on each FAT mount"]]:::ext
+    FM -. "finds" .-> ARC
+    FM --> N{"exactly one found?"}:::check
+    N -- "none or several" --> E2{{"error: says what to do,<br/>nothing changed"}}:::err
+    G -- yes --> T
+    N -- yes --> T[["tar -x as SUDO_USER<br/>into /var/tmp/t2-bcm-efi.*/"]]:::ext
+    T -. "reads" .-> ARC
+    T --> RN[["vendor/t2linux/rename_firmware.py<br/>→ firmware.tar"]]:::ext
+    RN --> CH{"Wi-Fi firmware for<br/>each of your chips?"}:::check
+    CH -- no --> E3{{"error, nothing changed"}}:::err
+    CH -- yes --> DR{"would replacing the installed package<br/>drop files this Mac's Wi-Fi loads?"}:::check
+    DR -- "yes, without --force" --> E4{{"error: lists the files,<br/>keeps the installed package"}}:::err
+    DR -- "no, or --force" --> PB["local_pkgbuild()<br/>pkgver = the archive's date"]:::fn
+    PB --> MP[["makepkg (as SUDO_USER)"]]:::ext
+    MP --> PU[["pacman -U (root)"]]:::ext
+    PU --> CL(["temp folder deleted;<br/>the EFI copy is left as it was"]):::cmd
+
+    classDef cmd   fill:#0072B2,stroke:#000,color:#fff
+    classDef check fill:#E69F00,stroke:#000,color:#000
+    classDef fn    fill:#56B4E9,stroke:#000,color:#000
+    classDef ext   fill:#CC79A7,stroke:#000,color:#000
+    classDef file  fill:#009E73,stroke:#000,color:#000
+    classDef err   fill:#D55E00,stroke:#000,color:#000
+```
+
+How it differs from firmware.sh's own `get_from_efi`, which does the same job on Linux:
+
+| | firmware.sh `get_from_efi` | `t2-bcm-hook --source efi` |
+|---|---|---|
+| Finding the archive | Mounts `/dev/nvme0n1p1` | Any mounted EFI partition, or `--archive` |
+| Unpacking | As root | As your user |
+| Where the files go | Unpacked into `/lib/firmware/brcm`; no package owns them | A pacman package named `apple-bcm-firmware`, so `pacman -R` removes it |
+| Checks | None | The same as `--source recovery`: this Mac's files, and what the installed package has |
+| The copy on the EFI partition | Asks whether to keep it, and deletes it by default | Only read |
+
+- **The package version is the archive's date,** for example `2026.12.03`, because
+  the archive doesn't say which macOS it came from. That sorts above Apple's version
+  numbers, so a later `--source recovery` package (`14.6.1`) installs with pacman's
+  "downgrading" warning.
+- **firmware.sh can also build a package itself,** on macOS (option 3,
+  `create_package`, for pacman, apt or dnf). That works too, but without the checks
+  against this Mac's Wi‑Fi.
+
+What was tested: no Mac with macOS was available, so `copy_to_efi` wasn't run.
+Instead, the Sonoma Recovery image's `/usr/share/firmware` was packed the way
+`copy_to_efi` packs macOS's (`tar` of the folder, then `gzip`), put in a folder that a
+stubbed `findmnt` reported as an EFI partition, and built by the real `makepkg` into
+the same 128 files as `--source recovery`. Also tested with stubs: no archive, two
+archives, `--archive` with a folder and with a wrong path, a missing file for this
+Mac, and an archive with `../` and `/` names, which wrote nothing outside its
+folder. The `pacman` steps were stubbed.
+
 ## Building from the submodule
 
 `modules/apple-bcm-firmware` is a git submodule
@@ -428,8 +514,8 @@ use it. With `--source submodule`, `add`:
 3. runs `makepkg` there as the user who ran `sudo` (`makepkg` refuses to run as root),
 4. installs the result with `pacman -U`, then deletes the temporary folder.
 
-`status` shows each source on its own line: `from repository:`, `from Recovery:` and
-`from submodule:`. If `makepkg` fails, the error suggests `--source recovery`.
+`status` shows each source on its own line: `from repository:`, `from Recovery:`,
+`from EFI copy:` and `from submodule:`. If `makepkg` fails, the error suggests `--source recovery`.
 
 > [!WARNING]
 > **The PKGBUILD can't build right now.** As of 2026-12-03, both of its firmware downloads

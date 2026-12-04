@@ -3,7 +3,8 @@
 Two separate bash utilities for Arch-based Linux on Intel Macs with Apple's T2 chip:
 
 - **[`t2-bcm-hook`](#t2-bcm-hook)** puts Apple's Wi‑Fi/Bluetooth firmware into the boot
-  image, and can fetch that firmware from Apple if macOS is gone.
+  image. It can fetch that firmware from Apple if macOS is gone, or package macOS's own
+  copy if it isn't.
 - **[`t2-fan`](#t2-fan)** decides who controls the fans: Apple's SMC, or a fail-safe
   custom curve.
 
@@ -72,7 +73,7 @@ flowchart TD
 
 This repo contains no Apple firmware, and it shouldn't: Apple's firmware has no license
 to redistribute it. `t2-bcm-hook` uses the `apple-bcm-firmware` package. If that's
-missing, it can get it in three ways:
+missing, it can get it in four ways:
 
 - **From a repository:** plain `add` installs it from a configured repository that has
   it (such as `arch-mact2`). If none does, it stops and suggests `--source recovery`.
@@ -80,6 +81,11 @@ missing, it can get it in three ways:
   signature, and builds the package on your machine. This works even with macOS
   deleted, and `--image` takes an image downloaded on another computer. See
   [No macOS left](docs/t2-bcm-hook.md#no-macos-left-firmware-from-apples-recovery-image).
+- **From macOS's own copy:** on a Mac that still has macOS, run t2linux's
+  [firmware.sh](https://wiki.t2linux.org/tools/firmware.sh) on macOS and choose
+  `copy_to_efi`; then `--source efi` builds the package from the copy it leaves on the
+  EFI partition. See
+  [macOS still installed](docs/t2-bcm-hook.md#macos-still-installed-firmware-from-its-efi-copy).
 - **From the submodule's PKGBUILD:** only with `--source submodule`. Its downloads
   currently return 404. See
   [Building from the submodule](docs/t2-bcm-hook.md#building-from-the-submodule).
@@ -189,6 +195,8 @@ Not tested:
   the `pacman` steps were simulated. This Mac still runs the Big Sur package.
 - **Whether the driver loads before the root filesystem is mounted.** The log shows
   when the driver loaded, but not when the root switch happened.
+- **`--source efi` on a Mac with macOS.** This Mac has none; it was tested with the
+  Recovery image's firmware packed the way firmware.sh's `copy_to_efi` packs macOS's.
 - **Bluetooth firmware.** This Mac's Bluetooth asks for `brcm/BCM.hcd`, which
   `apple-bcm-firmware` doesn't have; the controller still comes up without it.
 
