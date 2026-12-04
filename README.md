@@ -45,7 +45,8 @@ sudo ./t2-bcm-hook remove
 - **Chips:** Wi‑Fi BCM4355, 4364, 4377, 4378, 4387; Bluetooth BCM4377, 4378, 4387, 4388.
   It detects this Mac's chips. When it can tell this Mac's Wi‑Fi board, it adds only
   that board's files (`--all-boards` for all).
-- **Status:** in use on a real T2 MacBook Pro (BCM4364).
+- **Status:** in use on a real T2 MacBook Pro (BCM4364). See
+  [Tested on real hardware](#tested-on-real-hardware).
 
 ### How it works
 
@@ -110,7 +111,8 @@ sudo ./t2-fan remove
 - **Init system:** systemd, with a watchdog that catches a hung curve loop.
 - **Status:** in use on the same Mac, in `smc` mode day to day. `curve` mode, the
   hand-back to the SMC and a suspend were tested on its real fans. The `RAMP_DOWN`
-  limit hasn't been run on real fans yet.
+  limit hasn't been run on real fans yet. See
+  [Tested on real hardware](#tested-on-real-hardware).
 
 ### How it works
 
@@ -137,6 +139,65 @@ flowchart TD
     classDef boot  fill:#56B4E9,stroke:#000,color:#000
     classDef check fill:#E69F00,stroke:#000,color:#000
 ```
+
+## Tested on real hardware
+
+Both utilities were tested on one Mac, on 2026-12-03. macOS had been deleted from it.
+
+### The Mac
+
+- **Model:** MacBookPro16,2 (13-inch, 2020, four Thunderbolt 3 ports).
+- **CPU:** Intel Core i5-1038NG7, 4 cores / 8 threads. 16 GB RAM.
+- **Mac firmware:** 2103.160.2.0.0; T2 (iBridge) 23.16.16068.0.0.
+- **Wi‑Fi:** Broadcom BCM4364 (PCI `14e4:4464`), stepping b3, board `trinidad`.
+  Firmware 9.30.503.0.32.5.92.
+- **Bluetooth:** BCM4364B3 over UART. `t2-bcm-hook` doesn't handle it (see below).
+- **Fans:** two; 1250–6336 and 1350–6864 RPM.
+
+### The software
+
+- **System:** CachyOS (rolling), XFCE on X11, rEFInd.
+- **Kernels:** `linux-cachyos` 7.3.7-2, plus `linux-cachyos-lts` and
+  `linux-cachyos-hardened-lto`. SMC driver: `macsmc_hwmon`.
+- **Tools:** mkinitcpio 42.2, systemd 262.2, bash 5.3.20, Python 3.14, 7-Zip 26.06.
+- **Packages:** `apple-bcm-firmware` 14.0-1 (macOS Big Sur files, from a third-party
+  mirror); `t2fanrd` r12, installed but disabled.
+
+### t2-bcm-hook results
+
+| Test | Result |
+|---|---|
+| `add --with-modules` | found the board from the kernel log and ACPI; saved `brcmfmac4364b3-pcie.apple,trinidad` ✓ |
+| Rebuild | all three kernels' images got this Mac's 5 Apple files (108 for every board) and the Wi‑Fi driver ✓ |
+| Boot from that image | init at 0.35 s, driver at 0.87 s, firmware running at 1.80 s; Wi‑Fi up ✓ |
+| `--source recovery` | Sonoma 14.6.1 image (753 MiB) from Apple; Apple's signature and every chunk checked; package built with 128 files ✓ |
+| Damaged image | a changed image byte, a changed signature byte and a cut-short image were each refused ✓ |
+
+Not tested:
+
+- **Installing the Recovery-built package on this Mac.** It was built as a normal user;
+  the `pacman` steps were simulated. This Mac still runs the Big Sur package.
+- **Whether the driver loads before the root filesystem is mounted.** The log shows
+  when the driver loaded, but not when the root switch happened.
+- **Bluetooth firmware.** This Mac's Bluetooth asks for `brcm/BCM.hcd`, which
+  `apple-bcm-firmware` doesn't have; the controller still comes up without it.
+
+### t2-fan results
+
+With `--mode curve` and t2fanrd's default curve (55–75 °C, linear), logged every 0.5 s.
+Details in [docs/t2-fan.md](docs/t2-fan.md#tested-on-real-fans).
+
+| Test | Result |
+|---|---|
+| Idle, 54–61 °C | fans reach the curve's targets in 1–2 s ✓ |
+| Full load, 8 threads | both fans at max within 4 s; the CPU still hits its 100 °C limit ✓ |
+| `systemctl stop t2-fan` | the SMC has the fans again within 1 s ✓ |
+| Load after the stop | the SMC raises the fans itself, about 40 RPM/s ✓ |
+| `systemctl kill -s KILL` | fans back to the SMC within 1 s; curve back after 5 s ✓ |
+| Suspend (about 13 s) | fans stop for about 5 s after wake, then the curve has control ✓ |
+| `add --mode smc` | the SMC stops the fans when cool and starts them under load ✓ |
+
+Not tested: `RAMP_DOWN` (added after this test), `remove`, and longer suspends.
 
 ## Tests
 
