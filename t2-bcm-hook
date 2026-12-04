@@ -14,12 +14,13 @@
 # /etc/mkinitcpio.conf itself is never edited.
 #
 # Where apple-bcm-firmware comes from (--source):
-#   auto       (default) only if it isn't installed: the submodule
-#              modules/apple-bcm-firmware when checked out, else a repository
+#   auto       (default) only if it isn't installed: from a configured
+#              repository that has it; otherwise stops and suggests recovery
 #   recovery   download a macOS Recovery image from Apple, verify it, extract
 #              the firmware and install it as a local package. For Macs with no
 #              macOS left. Needs an internet connection and ~1 GiB in /var/tmp
-#   submodule  build modules/apple-bcm-firmware's PKGBUILD
+#   submodule  build modules/apple-bcm-firmware's PKGBUILD (its download
+#              URLs may be gone)
 #   repo       pacman -S from a configured repository (arch-mact2)
 # An explicit --source installs even when the package is already there.
 
@@ -281,14 +282,25 @@ EOF
 # An uninitialised submodule is an empty directory, so test for the file.
 fw_src_present() { [[ -f $FW_SRC_DIR/PKGBUILD ]]; }
 
+# Print the configured repository that has the package, if any. Read-only.
+# pacman -Si fails when no repository has it; that's an answer, not an error.
+pkg_repo() { { pacman -Si "$PKG" 2>/dev/null || true; } | sed -n 's/^Repository *: //p' | head -1; }
+
+# --source auto with the package missing. Only a repository is tried: the
+# Recovery download is ~750 MiB and the Mac may have no working network yet,
+# so that's left for the user to ask for, and the submodule's PKGBUILD points
+# at downloads that may be gone.
 install_firmware_pkg() {
-    if fw_src_present; then
-        build_firmware_pkg
-    else
-        info "$PKG is not installed; installing it from the configured repositories"
-        pacman -S --needed "$PKG" \
-            || die "could not install $PKG: add the arch-mact2 repository, or run 'git submodule update --init' to build it from $FW_SRC_DIR"
+    local repo
+    repo=$(pkg_repo)
+    if [[ -z $repo ]]; then
+        warn "$PKG is not installed, and no configured repository has it."
+        warn "Get it from Apple's macOS Recovery image (about 750 MiB, needs internet) by adding:"
+        warn "    --source recovery"
+        die "nothing was changed"
     fi
+    info "$PKG is not installed; installing it from the $repo repository"
+    pacman -S --needed "$PKG" || die "could not install $PKG from $repo"
 }
 
 # makepkg refuses to run as root, so packages are built as the account that
@@ -301,12 +313,12 @@ build_user() {
 }
 
 # Build the PKGBUILD in $2 as user $1 and install the result. $3 is extra
-# pacman -U flags.
+# pacman -U flags, $4 is added to the error if makepkg fails.
 makepkg_install() {
     local user=$1 dir=$2 pkgfile
     # PKGDEST/SRCDEST/BUILDDIR override any locations in the user's makepkg.conf.
     (cd "$dir" && sudo -u "$user" -H env PKGDEST="$dir" SRCDEST="$dir" BUILDDIR="$dir" makepkg --noconfirm) \
-        || die "makepkg failed; see the output above"
+        || die "makepkg failed; see the output above${4:+. $4}"
     pkgfile=$(find "$dir" -maxdepth 1 -name "$PKG-*.pkg.tar.*" ! -name '*.sig' | sort | tail -1)
     [[ -n $pkgfile ]] || die "makepkg finished but produced no $PKG package"
     # shellcheck disable=SC2086  # $3 is a word list of flags
@@ -330,7 +342,7 @@ build_firmware_pkg() {
     # shellcheck disable=SC2064  # expand $tmp now, it's local
     trap "rm -rf -- '$tmp'" EXIT
     install -o "$user" -m 644 "$FW_SRC_DIR/PKGBUILD" "$tmp/PKGBUILD"
-    makepkg_install "$user" "$tmp" --needed
+    makepkg_install "$user" "$tmp" --needed "If its downloads failed, use --source recovery instead"
     rm -rf -- "$tmp"
     trap - EXIT
 }
@@ -579,10 +591,18 @@ cmd_status() {
         printf 'package:         %s\n' "$(paint bad "$PKG not installed")"
     fi
     chips=$(detect_chips | paste -sd' ' -)
-    if fw_src_present; then
-        printf 'firmware source: %s\n' "$(paint ok "submodule PKGBUILD ($FW_SRC_DIR)")"
+    # Where add could get the package from.
+    c=$(pkg_repo)
+    printf 'from repository: %s\n' "$( [[ -n $c ]] && paint ok "$c (used by plain add)" || paint warn 'no configured repository has it')"
+    if [[ -f $MACRECOVERY && -f $RENAME_FW ]]; then
+        printf 'from Recovery:   %s\n' "$(paint ok 'ready (add --source recovery)')"
     else
-        printf 'firmware source: %s\n' "$(paint warn "submodule not checked out; using repositories (git submodule update --init)")"
+        printf 'from Recovery:   %s\n' "$(paint bad 'vendor/ files missing; re-clone the repository')"
+    fi
+    if fw_src_present; then
+        printf 'from submodule:  %s\n' "$(paint warn 'checked out (add --source submodule); its download URLs may be gone')"
+    else
+        printf 'from submodule:  %s\n' "$(paint warn 'not checked out')"
     fi
     if [[ $EUID -eq 0 ]]; then
         c=$(wifi_fw_prefix)

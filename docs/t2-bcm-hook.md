@@ -28,7 +28,7 @@ sudo ./t2-bcm-hook remove    # disable + delete the hook, rebuild initramfs
 | **Wi‑Fi chips** | Every chip in `apple-bcm-firmware`: BCM4355, 4364, 4377, 4378, 4387 |
 | **Bluetooth chips** | BCM4377, 4378, 4387, 4388 (`hci_bcm4377` driver) |
 | **Kernels / presets** | Every mkinitcpio preset, rebuilt together with `mkinitcpio -P` (UKIs built by presets included) |
-| **Package source** | By default, only if `apple-bcm-firmware` is missing: the `modules/apple-bcm-firmware` submodule's PKGBUILD when that's checked out, otherwise a configured repository (`arch-mact2`). With `--source recovery`, a macOS Recovery image downloaded from Apple, for Macs with no macOS left. See [No macOS left](#no-macos-left-firmware-from-apples-recovery-image) and [Building from the submodule](#building-from-the-submodule) |
+| **Package source** | By default, only if `apple-bcm-firmware` is missing: a configured repository that has it (such as `arch-mact2`). If none does, `add` stops, changes nothing, and suggests `--source recovery`, which builds it from a macOS Recovery image downloaded from Apple. The submodule's PKGBUILD is used only with `--source submodule`. See [No macOS left](#no-macos-left-firmware-from-apples-recovery-image) and [Building from the submodule](#building-from-the-submodule) |
 | **Broken `MODULES` entries** | Before rebuilding, checks every `MODULES` entry against every installed kernel and names the config file that lists any missing one. Suggests the new name for known renames (`apple-bce` → `t2bce_core` in kernel 7.3) |
 | **Firmware updates** | Handled automatically: mkinitcpio's own pacman hook rebuilds whenever `usr/lib/firmware/*` changes |
 
@@ -41,9 +41,9 @@ sudo ./t2-bcm-hook remove    # disable + delete the hook, rebuild initramfs
 | `add` | `--all` | Includes firmware for every chip |
 | `add` | `--with-modules` | Also puts the Wi‑Fi driver (`brcmfmac`, `brcmfmac_wcc`) in the initramfs. Adds the Bluetooth driver `hci_bcm4377` only when a selected chip uses it (4377, 4378, 4387, 4388, or `--all`), because it also pulls in firmware for every one of those chips |
 | `add` | `--force` | Continues even when no T2 controller is found. With `--source recovery`, also replaces an installed package that has files your Mac's Wi‑Fi loads and the new one lacks |
-| `add` | `--source auto` | Default. Installs the package only if it's missing, from the submodule or else a repository |
+| `add` | `--source auto` | Default. Installs the package only if it's missing, from a configured repository. If no repository has it, stops without changing anything and suggests `--source recovery` |
 | `add` | `--source recovery` | Gets the firmware from a macOS Recovery image on Apple's servers and installs it as a local package, even if one is installed. Needs internet and about 1 GiB free in `/var/tmp` |
-| `add` | `--source submodule` / `repo` | Builds the submodule's PKGBUILD, or runs `pacman -S`, even if the package is installed |
+| `add` | `--source submodule` / `repo` | Builds the submodule's PKGBUILD (its downloads may be gone), or runs `pacman -S`, even if the package is installed |
 | `add` | `--macos sonoma` / `ventura` / `monterey` | Which Recovery image `--source recovery` downloads. Default `sonoma` |
 | `add`, `remove` | `--no-rebuild` | Changes the files but doesn't run `mkinitcpio -P` |
 
@@ -93,16 +93,16 @@ flowchart TD
     C -- yes --> S{"--source?"}:::check
     S -- "auto (default)" --> P[["pacman -Q apple-bcm-firmware"]]:::ext
     P -- installed --> W
-    P -- missing --> SM{"submodule PKGBUILD<br/>checked out?"}:::check
-    SM -- "yes" --> MP
-    SM -- "no" --> PI
+    P -- missing --> SI[["pacman -Si apple-bcm-firmware"]]:::ext
+    SI -- "a repository has it" --> PI
+    SI -- "none has it" --> E7{{"stop, nothing changed:<br/>suggests --source recovery"}}:::err
     S -- "submodule" --> MP[["makepkg as SUDO_USER<br/>in a temp copy"]]:::ext
     S -- "repo" --> PI[["pacman -S --needed apple-bcm-firmware"]]:::ext
     S -- "recovery" --> REC["build_recovery_pkg()<br/>(next diagram)"]:::fn
-    MP -- fails --> E6{{"error: makepkg failed"}}:::err
+    MP -- fails --> E6{{"error: makepkg failed,<br/>suggests --source recovery"}}:::err
     MP -- ok --> PU[["pacman -U built package"]]:::ext
     REC --> PU
-    PI -- fails --> E4{{"error: add the arch-mact2 repo<br/>or init the submodule"}}:::err
+    PI -- fails --> E4{{"error: could not install<br/>from that repository"}}:::err
     PI -- ok --> W
     PU --> W["write_owned() ×2"]:::fn
     W -. "hook_body()" .-> F1[("/etc/initcpio/install/<br/>apple-bcm-firmware")]:::file
@@ -203,6 +203,8 @@ flowchart TD
 flowchart LR
     A(["t2-bcm-hook status"]):::cmd --> T["is_t2()"]:::fn
     A --> P[["pacman -Q apple-bcm-firmware"]]:::ext
+    A --> SI[["pacman -Si apple-bcm-firmware<br/>(which repository has it)"]]:::ext
+    A -. "vendor/ present?" .-> V[("vendor/ and<br/>modules/apple-bcm-firmware")]:::file
     A --> D["detect_chips()"]:::fn --> L[["lspci -d 14e4:"]]:::ext
     A --> O["owned()"]:::fn
     O -. "reads" .-> F1[("install/apple-bcm-firmware")]:::file
@@ -349,15 +351,16 @@ weren't tried. The package isn't redistributable: it contains Apple's firmware.
 
 `modules/apple-bcm-firmware` is a git submodule
 ([NoaHimesaka1873/apple-bcm-firmware](https://github.com/NoaHimesaka1873/apple-bcm-firmware),
-branch `senpai`, pinned at `805a1ff`). It holds a PKGBUILD, not firmware. When `apple-bcm-firmware` isn't installed and
-the submodule is checked out, `add`:
+branch `senpai`, pinned at `805a1ff`). It holds a PKGBUILD, not firmware. Plain `add` doesn't
+use it. With `--source submodule`, `add`:
 
 1. installs the build tools with pacman (`python`, `tar`, `git`, `base-devel`),
 2. copies the PKGBUILD to a temporary folder, so the submodule stays clean,
 3. runs `makepkg` there as the user who ran `sudo` (`makepkg` refuses to run as root),
 4. installs the result with `pacman -U`, then deletes the temporary folder.
 
-`status` shows which source applies (`firmware source:`).
+`status` shows each source on its own line: `from repository:`, `from Recovery:` and
+`from submodule:`. If `makepkg` fails, the error suggests `--source recovery`.
 
 > [!WARNING]
 > **The PKGBUILD can't build right now.** As of 2026-12-03, both of its firmware downloads

@@ -12,7 +12,7 @@ Each one has `add`, `remove` and a read-only `status`, and only touches files it
 ```bash
 git clone --recurse-submodules https://github.com/Karathera/t2-linux-tools
 cd t2-linux-tools
-sudo ./t2-bcm-hook add --with-modules
+sudo ./t2-bcm-hook add --with-modules   # add --source recovery if it asks
 sudo ./t2-fan add --mode smc
 ./t2-bcm-hook status
 ./t2-fan status
@@ -64,12 +64,15 @@ flowchart TD
 
 This repo contains no Apple firmware, and it shouldn't: Apple's firmware has no license
 to redistribute it. `t2-bcm-hook` uses the `apple-bcm-firmware` package. If that's
-missing, it can get the firmware in two ways:
+missing, it can get it in three ways:
 
+- **From a repository:** plain `add` installs it from a configured repository that has
+  it (such as `arch-mact2`). If none does, it stops and suggests `--source recovery`.
 - **From Apple:** `--source recovery` downloads a macOS Recovery image, checks Apple's
   signature, and builds the package on your machine. This works even with macOS
   deleted. See [No macOS left](docs/t2-bcm-hook.md#no-macos-left-firmware-from-apples-recovery-image).
-- **From the submodule's PKGBUILD:** its downloads currently return 404. See
+- **From the submodule's PKGBUILD:** only with `--source submodule`. Its downloads
+  currently return 404. See
   [Building from the submodule](docs/t2-bcm-hook.md#building-from-the-submodule).
 
 ## License
