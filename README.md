@@ -27,8 +27,8 @@ sudo ./t2-fan add --mode smc
 
 Testing status:
 - `t2-bcm-hook` is in use on a real T2 MacBook Pro.
-- `t2-fan`'s `curve` mode is tested only against simulated fan files so far. `smc`
-  mode runs on real hardware.
+- `t2-fan` is in use on the same Mac. `curve` mode, its hand-back to the SMC and a
+  suspend were tested on its real fans; `smc` mode is what it runs day to day.
 
 ## How it works
 

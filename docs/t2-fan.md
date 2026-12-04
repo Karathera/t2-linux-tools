@@ -13,11 +13,11 @@ sudo ./t2-fan remove              # undo everything add did
 ./t2-fan status                   # read-only report (no root needed)
 ```
 
-> [!WARNING]
-> **Not yet tested on real fans.** The fail-safe was tested against simulated fan files,
-> not the real SMC. Switching a fan back to automatic by writing `0` to `fanN_target`
-> is based on reading the T2 kernel patch, and the module you have installed may differ.
-> Before trusting `curve` mode, check it once by hand (see
+> [!NOTE]
+> **Tested on one Mac's real fans:** a MacBookPro16,2 with `linux-cachyos` 7.3.7 (see
+> [Tested on real fans](#tested-on-real-fans)). The curve, the hand-back to the SMC on
+> stop and on `SIGKILL`, and a suspend all worked. Your kernel's `macsmc_hwmon` may
+> differ, so check `curve` mode once by hand (see
 > [Checking curve mode on your Mac](#checking-curve-mode-on-your-mac)).
 
 ## What it supports
@@ -140,7 +140,10 @@ flowchart TD
   `SIGKILL` and a watchdog kill.
 - **A hang is caught.** If the loop stops sending watchdog pings for 5 × `INTERVAL`
   seconds, systemd kills it, and `ExecStopPost` runs.
-- **Target is re-written every pass,** so manual mode is re-applied after a resume.
+- **Target is re-written every pass.** The driver remembers whether a fan is in manual
+  mode and doesn't send manual mode again while it thinks it is, so this alone may not
+  regain control if the SMC reset itself. On the tested Mac the curve kept control
+  after a suspend.
 - **Last line of defence (not part of this script):** the CPU throttles itself, and
   finally shuts down, when it overheats, whatever the fans are doing.
 
@@ -164,12 +167,39 @@ units with the same `Type=notify`, watchdog and `ExecStopPost` as the real servi
 | `systemctl stop` | targets reset to 0 ✓ |
 | `MODE=smc` | no writes, service exits successfully ✓ |
 
-Not run: `add` and `remove` as root, and anything on the real SMC.
+Not run here: `add` and `remove` as root, and anything on the real SMC. See
+[Tested on real fans](#tested-on-real-fans) for those.
 
 `tests/run.sh t2-fan` repeats most of these on a fake `/sys`, without systemd: the curve
 math, both config files, driver detection, handing fans back on every way out of the
 loop, and `add`/`remove` with their files in a temporary folder. The `SIGKILL`,
 `SIGSTOP` and watchdog cases above need real systemd, so they aren't part of it.
+
+### Tested on real fans
+
+On 2026-12-03, on a MacBookPro16,2 (13", two fans) with `linux-cachyos` 7.3.7, with
+`sudo ./t2-fan add --mode curve` and t2fanrd's default curve (55–75 °C, linear). Fan
+targets, speeds and the CPU temperature were logged every 0.5 s:
+
+| Case | Result |
+|---|---|
+| Idle, 54–61 °C | targets 1250–2267 RPM as the curve says; fans reach them in 1–2 s ✓ |
+| Full load on all 8 threads | both fans at max (6336 / 6864 RPM) within 4 s ✓ |
+| `systemctl stop t2-fan` | SMC takes the fans back within 1 s ✓ |
+| Load after the stop | the SMC raises the fans itself, about 40 RPM/s ✓ |
+| `systemctl kill -s KILL t2-fan` | fans back to the SMC within 1 s; curve restarted after 5 s ✓ |
+| Suspend (deep) and wake | fans stopped for about 5 s after wake, then the curve kept control; a load took them to max in 2 s ✓ |
+| `add --mode smc` | the SMC stops both fans at 52–56 °C, and starts and raises them under load ✓ |
+
+What else it showed:
+
+- **The CPU reaches 100 °C under full load** even with both fans at max. That's where
+  the CPU throttles itself on this Mac, whatever controls the fans.
+- **On every hand-back the SMC first raises the fans** to about 3300–4500 RPM, then lowers
+  them slowly.
+- **Around `low_temp` the curve changes the speed often.** At 54–56 °C the target
+  switched between 1250 and 1504 RPM every few seconds. The SMC changes speed slowly.
+- **One suspend, about 13 s long.** Longer sleeps weren't tried. `remove` wasn't run.
 
 ## Checking curve mode on your Mac
 

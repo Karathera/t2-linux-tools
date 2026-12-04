@@ -315,8 +315,9 @@ curve_loop() {
         t=$(cpu_temp) && [[ $t =~ ^[0-9]+$ ]] || { warn "cannot read CPU temperature"; return 1; }
         for n in "${fans[@]}"; do
             target=$(curve_speed "$t" "${low[$n]}" "${high[$n]}" "${shape[$n]}" "${full[$n]}" "${min[$n]}" "${max[$n]}")
-            # Rewritten every pass, so manual mode is re-asserted after a
-            # resume or anything else that reset the SMC.
+            # Rewritten every pass. The driver caches manual mode, so this
+            # may not regain a fan the SMC took back on its own; a tested
+            # suspend kept control anyway (docs/t2-fan.md).
             echo "$target" >"$dir/fan${n}_target" \
                 || { warn "fan $n: write of $target RPM refused"; return 1; }
         done

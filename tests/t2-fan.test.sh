@@ -306,7 +306,7 @@ grep -q something=1 "$ROOT/etc/modprobe.d/t2-fan.conf" && ok "  ...file unchange
 section "status"
 reset_root; mk_sys "$TEST_TMP/sys/macsmc" macsmc Y
 expect "fake macsmc: report and fan table" 0 '^SMC driver: +macsmc' '^mode \(config\): +! not installed' \
-    '^fan_control: +✓ Y$' '^CPU package: +65 °C' '^1 +Left +2000 +1200 +6000 +3000$' \
+    '^fan_control: +✓ Y( |$)' '^CPU package: +65 °C' '^1 +Left +2000 +1200 +6000 +3000$' \
     '^2 +Right +2100 +2000 +6000 +3000$' -- fan_env main status
 expect "fake applesmc: output column" 0 '^SMC driver: +applesmc' '^1 +Left +2000 +1200 +6000 +3000$' \
     -- with_env T2FAN_SYS="$TEST_TMP/sys/applesmc" fan_env main status
