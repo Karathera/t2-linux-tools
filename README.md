@@ -81,16 +81,19 @@ missing, it can get it in three ways:
 tests/run.sh
 ```
 
-It needs no root and no network, and never touches `/etc` or `/boot`: `pacman`,
-`sudo`, `makepkg`, the kernel log and the ACPI tables are replaced by stubs. Some tests
-use what your system has, and are skipped when it's missing:
+It needs no root and no network, and never touches `/etc`, `/boot` or your fans:
+`pacman`, `sudo`, `makepkg`, `systemctl`, the kernel log and the ACPI tables are
+replaced by stubs, and `t2-fan` runs against a fake `/sys` with its files moved into a
+temporary folder. `tests/run.sh t2-fan` runs one file. Some `t2-bcm-hook` tests use what
+your system has, and are skipped when it's missing:
 
 - **Real `mkinitcpio` builds:** need Apple firmware in `/usr/lib/firmware/brcm`.
 - **Real Recovery image:** needs one saved by `macrecovery.py` in
   `~/.cache/t2-linux-tools/recovery/sonoma`, or set `T2_TEST_IMAGE` to its folder.
 - **`--source submodule`:** needs the submodule checked out.
 
-`t2-fan` has no automated tests yet.
+The tests can't show that real fans follow the curve; see
+[Checking curve mode on your Mac](docs/t2-fan.md#checking-curve-mode-on-your-mac).
 
 ## License
 

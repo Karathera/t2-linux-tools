@@ -34,7 +34,9 @@ expect() {
     local -a pats=()
     while [[ $1 != -- ]]; do pats+=("$1"); shift; done; shift
     local out rc p
-    out=$("$@" 2>&1); rc=$?
+    # exec 2>&1, not "$@" 2>&1: bash lets an exit trap's stderr escape a
+    # redirection on a function call whose body is a subshell.
+    out=$(exec 2>&1; "$@"); rc=$?
     if [[ $rc != "$want" ]]; then bad "$name: exit $rc, wanted $want" "$out"; return; fi
     for p in "${pats[@]}"; do
         if [[ $p == '!'* ]]; then

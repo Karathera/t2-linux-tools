@@ -218,7 +218,9 @@ curve_settings() {
             v = $0; sub(/^[^=]*=/, "", v); gsub(/[[:space:]]/, "", v)
             val[k] = v
         }
-        END { print val["low_temp"], val["high_temp"], val["speed_curve"], val["always_full_speed"] }
+        # "-" for a missing key, so a later value never shifts into its place.
+        function get(k) { return (k in val && val[k] != "") ? val[k] : "-" }
+        END { print get("low_temp"), get("high_temp"), get("speed_curve"), get("always_full_speed") }
     ' "$CURVE_CONF" ) || true
     read -r low high shape full <<<"$out"
     [[ ${low:-} =~ ^[0-9]+$ ]] || low=55

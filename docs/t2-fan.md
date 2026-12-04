@@ -28,7 +28,7 @@ sudo ./t2-fan remove              # undo everything add did
 | **SMC drivers** | `macsmc` (linux-cachyos 7.3+, T2 patches) and `applesmc` (older kernels) |
 | **Choosing a driver** | Detected at every boot from `/sys`, not from the kernel version |
 | **Modes** | `smc`: Apple's built-in curve, nothing runs. `curve`: custom curve, `t2-fan` on macsmc and `t2fanrd` on applesmc |
-| **Curve settings** | Read from t2fanrd's `/etc/t2fand.conf` (`[Fan1]`, `[Fan2]`: `low_temp`, `high_temp`, `speed_curve`, `always_full_speed`), so both drivers use one curve. Defaults are 55–75 °C, linear |
+| **Curve settings** | Read from t2fanrd's `/etc/t2fand.conf` (`[Fan1]`, `[Fan2]`: `low_temp`, `high_temp`, `speed_curve`, `always_full_speed`), so both drivers use one curve. Defaults are 55–75 °C, linear, also for any key a section leaves out |
 | **Init system** | systemd (uses `Type=notify` and a watchdog) |
 
 ### What `add` changes
@@ -165,6 +165,11 @@ units with the same `Type=notify`, watchdog and `ExecStopPost` as the real servi
 | `MODE=smc` | no writes, service exits successfully ✓ |
 
 Not run: `add` and `remove` as root, and anything on the real SMC.
+
+`tests/run.sh t2-fan` repeats most of these on a fake `/sys`, without systemd: the curve
+math, both config files, driver detection, handing fans back on every way out of the
+loop, and `add`/`remove` with their files in a temporary folder. The `SIGKILL`,
+`SIGSTOP` and watchdog cases above need real systemd, so they aren't part of it.
 
 ## Checking curve mode on your Mac
 
