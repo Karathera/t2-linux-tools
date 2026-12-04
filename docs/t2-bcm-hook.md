@@ -36,7 +36,8 @@ sudo ./t2-bcm-hook remove    # disable + delete the hook, rebuild initramfs
 
 | Command | Option | Effect |
 |---|---|---|
-| `add` | *(none)* | Detects your Broadcom chip with `lspci` and includes only its firmware (~2 MiB rather than ~20 MiB) |
+| `add` | *(none)* | Detects your Broadcom chip with `lspci` and includes only its firmware (~2 MiB rather than ~20 MiB). When it can also tell which Wi‑Fi board the Mac has, it includes only that board's files (5 instead of 108 on a MacBookPro16,2). See [Only this Mac's Wi‑Fi files](#only-this-macs-wi-fi-files) |
+| `add` | `--all-boards` | Keeps every board's files for the chip, for example to move the disk to another Mac |
 | `add` | `--chip N` | Includes firmware for chip `N` (e.g. `4364`). Can be repeated |
 | `add` | `--all` | Includes firmware for every chip |
 | `add` | `--with-modules` | Also puts the Wi‑Fi driver (`brcmfmac`, `brcmfmac_wcc`) in the initramfs. Adds the Bluetooth driver `hci_bcm4377` only when a selected chip uses it (4377, 4378, 4387, 4388, or `--all`), because it also pulls in firmware for every one of those chips |
@@ -53,7 +54,7 @@ sudo ./t2-bcm-hook remove    # disable + delete the hook, rebuild initramfs
 | Path | Purpose |
 |---|---|
 | `/etc/initcpio/install/apple-bcm-firmware` | The build hook (its `build()` function) |
-| `/etc/mkinitcpio.conf.d/90-apple-bcm-firmware.conf` | Turns the hook on with `HOOKS+=(apple-bcm-firmware)` and holds `APPLE_BCM_CHIPS` / `APPLE_BCM_MODULES` |
+| `/etc/mkinitcpio.conf.d/90-apple-bcm-firmware.conf` | Turns the hook on with `HOOKS+=(apple-bcm-firmware)` and holds `APPLE_BCM_CHIPS`, `APPLE_BCM_MODULES` and `APPLE_BCM_PREFIX` |
 
 Both files carry a `# managed-by: t2-bcm-hook` marker. The script won't overwrite or
 delete a file at either path unless the marker is there.
@@ -137,13 +138,17 @@ the image.
 
 ```mermaid
 flowchart LR
-    MK[["mkinitcpio -P"]]:::ext -- "sources" --> CF[("90-apple-bcm-firmware.conf<br/>HOOKS+=(apple-bcm-firmware)<br/>APPLE_BCM_CHIPS=(4364)<br/>APPLE_BCM_MODULES=0|1")]:::file
+    MK[["mkinitcpio -P"]]:::ext -- "sources" --> CF[("90-apple-bcm-firmware.conf<br/>HOOKS+=(apple-bcm-firmware)<br/>APPLE_BCM_CHIPS=(4364)<br/>APPLE_BCM_MODULES=0|1<br/>APPLE_BCM_PREFIX='...'")]:::file
     MK -- "for each preset,<br/>calls build()" --> B["build()<br/>in /etc/initcpio/install/<br/>apple-bcm-firmware"]:::fn
     B --> Q{"APPLE_BCM_CHIPS<br/>empty?"}:::check
     Q -- "yes" --> GA["glob brcm/*apple,*<br/>(every chip)"]:::fn
-    Q -- "no" --> GC["glob brcm/brcmfmac{chip}*apple,*<br/>and brcm/brcmbt{chip}*apple,*"]:::fn
+    Q -- "no" --> PQ{"APPLE_BCM_PREFIX set and<br/>some file matches it?"}:::check
+    PQ -- "yes" --> GP["glob brcm/{prefix}*<br/>(this Mac's Wi-Fi board)"]:::fn
+    PQ -- "no" --> GC["glob brcm/brcmfmac{chip}*apple,*<br/>(every board)"]:::fn
+    GP --> GB["glob brcm/brcmbt{chip}*apple,*<br/>(Bluetooth)"]:::fn
+    GC --> GB
     GA --> AF[["add_file"]]:::ext
-    GC --> AF
+    GB --> AF
     FW[("/usr/lib/firmware/brcm/<br/>from apple-bcm-firmware")]:::file -. "read" .-> AF
     AF -. "copied into" .-> IMG[("/boot/initramfs-*.img")]:::file
     B --> MQ{"APPLE_BCM_MODULES=1?"}:::check
@@ -161,6 +166,28 @@ flowchart LR
     classDef file  fill:#009E73,stroke:#000,color:#000
     classDef err   fill:#D55E00,stroke:#000,color:#000
 ```
+
+### Only this Mac's Wi‑Fi files
+
+`brcmfmac` only ever loads files starting with one prefix, made of the chip, its
+stepping and the Mac's Wi‑Fi board: for example `brcmfmac4364b3-pcie.apple,trinidad` on
+a MacBookPro16,2. When `add` can read that prefix (it needs root, a `brcmfmac` line in
+the boot log, and one ACPI `module-instance`; see
+[Which files your Mac needs](#no-macos-left-firmware-from-apples-recovery-image)), it
+saves it as `APPLE_BCM_PREFIX` and the hook copies only those Wi‑Fi files.
+
+Measured on a MacBookPro16,2 with mkinitcpio's default zstd compression: 5 firmware
+files instead of 108, and each image is 1.4 MB smaller (7.95 MB instead of 9.35 MB in a
+test image with only the `base` hook).
+
+- **Never left without firmware:** if no file matches the saved prefix, for example
+  after a firmware update renamed them, the hook warns and copies every board's files
+  for the chip.
+- **Not detected, nothing changes:** with no prefix found, or with `--all`, `--all-boards`,
+  or several chips, `APPLE_BCM_PREFIX` stays empty and every board's files are copied,
+  as before.
+- **Existing setups:** run `sudo ./t2-bcm-hook add` again to save the prefix; until
+  then, the old drop-in keeps copying every board's files.
 
 ### `remove`
 

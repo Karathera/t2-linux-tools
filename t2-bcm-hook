@@ -3,7 +3,7 @@
 # Broadcom Wi-Fi/Bluetooth firmware (apple-bcm-firmware) into the initramfs
 # on T2 Macs running Arch Linux.
 #
-#   t2-bcm-hook add    [--all | --chip N ...] [--with-modules] [--no-rebuild] [--force]
+#   t2-bcm-hook add    [--all | --chip N ...] [--all-boards] [--with-modules] [--no-rebuild] [--force]
 #                      [--source auto|recovery|submodule|repo] [--macos sonoma|ventura|monterey]
 #                      [--image PATH]
 #   t2-bcm-hook remove [--no-rebuild]
@@ -222,18 +222,35 @@ hook_body() {
 #
 # Settings, read from /etc/mkinitcpio.conf.d/90-apple-bcm-firmware.conf:
 #   APPLE_BCM_CHIPS=(4364 ...)   only these chips; empty = every Apple file
+#   APPLE_BCM_PREFIX=brcmfmac4364b3-pcie.apple,trinidad
+#                                only the Wi-Fi files this Mac loads; if none
+#                                match, every board's files for the chip
 #   APPLE_BCM_MODULES=1          also add the brcmfmac Wi-Fi driver, plus the
 #                                hci_bcm4377 Bluetooth driver when a chip it
 #                                drives (4377, 4378, 4387, 4388) is selected
 
 build() {
-    local fwdir=/usr/lib/firmware/brcm f n=0
-    local -a globs=()
+    local fwdir=/usr/lib/firmware/brcm f n=0 c
+    local -a globs=() own=()
+
+    # t2-bcm-hook add stores the prefix of the files this Mac's Wi-Fi loads.
+    # If a firmware update renamed them, fall back rather than leave it out.
+    if [[ -n ${APPLE_BCM_PREFIX:-} ]]; then
+        own=("$fwdir/$APPLE_BCM_PREFIX"*)
+        if [[ ! -f ${own[0]} ]]; then
+            warning "apple-bcm-firmware: no file matches $APPLE_BCM_PREFIX*; adding every board's files"
+            own=()
+        fi
+    fi
 
     if (( ${#APPLE_BCM_CHIPS[@]} )); then
-        local c
         for c in "${APPLE_BCM_CHIPS[@]}"; do
-            globs+=("$fwdir/brcmfmac${c}"*'apple,'* "$fwdir/brcmbt${c}"*'apple,'*)
+            if (( ${#own[@]} )); then
+                globs+=("${own[@]}")
+            else
+                globs+=("$fwdir/brcmfmac${c}"*'apple,'*)
+            fi
+            globs+=("$fwdir/brcmbt${c}"*'apple,'*)
         done
     else
         globs+=("$fwdir/"*'apple,'*)
@@ -272,13 +289,14 @@ EOF
 }
 
 conf_body() {
-    local chips=$1 modules=$2
+    local chips=$1 modules=$2 prefix=${3:-}
     cat <<EOF
 $MARKER
 # Enables the $HOOK_NAME build hook. Remove with: t2-bcm-hook remove
 HOOKS+=($HOOK_NAME)
 APPLE_BCM_CHIPS=($chips)
 APPLE_BCM_MODULES=$modules
+APPLE_BCM_PREFIX='$prefix'
 EOF
 }
 
@@ -535,13 +553,14 @@ EOF
 }
 
 cmd_add() {
-    local all=0 modules=0 do_rebuild=1 force=0 source=auto macos= image=
+    local all=0 all_boards=0 modules=0 do_rebuild=1 force=0 source=auto macos= image= prefix=
     local -a chips=()
     while (($#)); do
         case $1 in
             --all) all=1 ;;
             --chip) [[ ${2:-} =~ ^4[0-9]{3}$ ]] || die "--chip needs a chip number like 4364"
                     chips+=("$2"); shift ;;
+            --all-boards) all_boards=1 ;;
             --with-modules) modules=1 ;;
             --no-rebuild) do_rebuild=0 ;;
             --force) force=1 ;;
@@ -591,9 +610,21 @@ cmd_add() {
         repo)      pacman -S --needed "$PKG" || die "could not install $PKG from the configured repositories" ;;
     esac
 
+    # Only this Mac's Wi-Fi files, when the board is known and it's the one
+    # chip selected; a firmware rename falls back to every board in the hook.
+    if ((!all_boards && ${#chips[@]} == 1)); then
+        prefix=$(wifi_fw_prefix)
+        if [[ -n $prefix && ${prefix:8:4} == "${chips[0]}" ]]; then
+            info "the boot image gets only the files this Mac's Wi-Fi loads: $prefix* (--all-boards keeps every board)"
+        else
+            [[ -n $prefix ]] || info "couldn't detect this Mac's Wi-Fi board; including every board's files for BCM${chips[0]}"
+            prefix=
+        fi
+    fi
+
     install -d -m 755 "$(dirname "$HOOK_FILE")"
     write_owned "$HOOK_FILE" "$(hook_body)"
-    write_owned "$CONF_FILE" "$(conf_body "${chips[*]}" "$modules")"
+    write_owned "$CONF_FILE" "$(conf_body "${chips[*]}" "$modules" "$prefix")"
     info "installed $HOOK_FILE"
     info "enabled hook via $CONF_FILE"
 
