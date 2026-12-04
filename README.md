@@ -25,6 +25,7 @@ Both need:
 In the diagrams below, solid arrows are calls and dotted arrows are files written or
 read. Rounded boxes are what you run, double-edged boxes are system tools, cylinders are
 files, diamonds are decisions, and square boxes are what happens at boot and after.
+Labelled frames group steps by when they happen.
 
 ## t2-bcm-hook
 
@@ -118,20 +119,29 @@ sudo ./t2-fan remove
 
 ```mermaid
 flowchart TD
-    FAN(["t2-fan add"]):::cmd -. "writes" .-> FC[("/etc/t2-fan.conf")]:::file
-    FAN -. "writes" .-> UB[("t2-fan.service +<br/>/usr/local/bin/t2-fan")]:::file
-    FAN --> SC[["systemctl enable,<br/>restart"]]:::ext
-    SC --> RUN["boot: systemd runs<br/>t2-fan run"]:::boot
-    RUN -. "reads MODE" .-> FC
-    RUN --> D{"MODE, and which<br/>SMC driver?"}:::check
-    D -- "smc, no driver,<br/>or no t2fanrd" --> SMC["fans: the SMC's<br/>own curve"]:::boot
-    D -- "curve + applesmc" --> T2[["t2fanrd"]]:::ext
-    D -- "curve + macsmc" --> LOOP["curve loop writes<br/>each fanN_target"]:::boot
-    T2 -. "reads curve" .-> TC[("/etc/t2fand.conf")]:::file
-    LOOP -. "reads curve" .-> TC
-    LOOP -- "stop, crash<br/>or hang" --> R[["systemd: t2-fan<br/>restore-auto"]]:::ext
+    subgraph INSTALL["install, once"]
+        ADD(["t2-fan add"]):::cmd
+        ADD -. "writes" .-> CONF[("/etc/t2-fan.conf<br/>MODE=smc or curve")]:::file
+        ADD -. "writes" .-> UNIT[("t2-fan.service +<br/>/usr/local/bin/t2-fan")]:::file
+        ADD --> SC[["systemctl enable,<br/>restart"]]:::ext
+    end
+    subgraph BOOT["every boot"]
+        RUN["systemd starts<br/>t2-fan run"]:::boot --> D{"MODE and<br/>SMC driver?"}:::check
+        D -- "smc, no driver<br/>or no t2fanrd" --> SMC["the SMC runs<br/>the fans"]:::boot
+        D -- "curve +<br/>applesmc" --> T2[["t2fanrd follows<br/>/etc/t2fand.conf"]]:::ext
+        D -- "curve +<br/>macsmc" --> LOOP["curve loop: /etc/t2fand.conf<br/>→ each fanN_target"]:::boot
+    end
+    subgraph SAFE["fail-safe"]
+        R[["systemd runs<br/>t2-fan restore-auto"]]:::ext --> BACK["the SMC runs<br/>the fans"]:::boot
+    end
+    SC --> RUN
+    CONF -. "reads MODE" .-> D
     T2 -- "stop or crash" --> R
-    R --> SMC
+    LOOP -- "stop, crash<br/>or hang" --> R
+
+    style INSTALL fill:none,stroke:#888
+    style BOOT fill:none,stroke:#888
+    style SAFE fill:none,stroke:#888
 
     classDef cmd   fill:#0072B2,stroke:#000,color:#fff
     classDef ext   fill:#CC79A7,stroke:#000,color:#000
