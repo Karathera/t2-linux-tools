@@ -389,7 +389,7 @@ wifi_fw_prefix() {
     local -a boards
     chipstep=$( { dmesg 2>/dev/null; journalctl -k -b -q --no-pager 2>/dev/null; } \
         | grep -oE 'using brcm/brcmfmac4[0-9]{3}[a-z][0-9]-pcie' | tail -1 \
-        | sed 's#.*/brcmfmac##; s#-pcie$##')
+        | sed 's#.*/brcmfmac##; s#-pcie$##') || true  # no such line: grep fails under pipefail
     # AML keeps the property name and its string value as adjacent strings.
     mapfile -t boards < <(cat /sys/firmware/acpi/tables/DSDT /sys/firmware/acpi/tables/SSDT* 2>/dev/null \
         | strings | grep -A1 -x module-instance | grep -vx -e module-instance -e -- | sort -u)

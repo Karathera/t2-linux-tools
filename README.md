@@ -75,6 +75,23 @@ missing, it can get it in three ways:
   currently return 404. See
   [Building from the submodule](docs/t2-bcm-hook.md#building-from-the-submodule).
 
+## Tests
+
+```bash
+tests/run.sh
+```
+
+It needs no root and no network, and never touches `/etc` or `/boot`: `pacman`,
+`sudo`, `makepkg`, the kernel log and the ACPI tables are replaced by stubs. Some tests
+use what your system has, and are skipped when it's missing:
+
+- **Real `mkinitcpio` builds:** need Apple firmware in `/usr/lib/firmware/brcm`.
+- **Real Recovery image:** needs one saved by `macrecovery.py` in
+  `~/.cache/t2-linux-tools/recovery/sonoma`, or set `T2_TEST_IMAGE` to its folder.
+- **`--source submodule`:** needs the submodule checked out.
+
+`t2-fan` has no automated tests yet.
+
 ## License
 
 MIT, see [LICENSE](LICENSE). It covers the code written for this repo. The pinned
