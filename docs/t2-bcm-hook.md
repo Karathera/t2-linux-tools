@@ -45,6 +45,7 @@ sudo ./t2-bcm-hook remove    # disable + delete the hook, rebuild initramfs
 | `add` | `--source recovery` | Gets the firmware from a macOS Recovery image on Apple's servers and installs it as a local package, even if one is installed. Needs internet and about 1 GiB free in `/var/tmp` |
 | `add` | `--source submodule` / `repo` | Builds the submodule's PKGBUILD (its downloads may be gone), or runs `pacman -S`, even if the package is installed |
 | `add` | `--macos sonoma` / `ventura` / `monterey` | Which Recovery image `--source recovery` downloads. Default `sonoma` |
+| `add` | `--image PATH` | With `--source recovery`: use a `BaseSystem.dmg` downloaded on another computer instead of downloading. `PATH` is the `.dmg` or its folder; its `.chunklist` must be next to it. No network needed. See [No network on the Mac](#no-network-on-the-mac-an-image-from-another-computer) |
 | `add`, `remove` | `--no-rebuild` | Changes the files but doesn't run `mkinitcpio -P` |
 
 ### Files it owns
@@ -257,20 +258,27 @@ sudo ./t2-bcm-hook add --source recovery --with-modules
 ```
 
 It needs a working internet connection (Ethernet, USB tethering, or a phone hotspot
-over USB) and about 1 GiB free in `/var/tmp`. Run it with `sudo` from your own
-account: everything except the two pacman steps runs as that account, not as root.
+over USB) and about 1 GiB free in `/var/tmp`. Without one, see
+[No network on the Mac](#no-network-on-the-mac-an-image-from-another-computer). Run
+it with `sudo` from your own account: everything except the two pacman steps runs as
+that account, not as root.
 
 ```mermaid
 flowchart TD
     A(["add --source recovery"]):::cmd --> U{"run with sudo from<br/>a normal account?"}:::check
     U -- no --> E1{{"error: needs SUDO_USER"}}:::err
     U -- yes --> DEP[["pacman -S --needed --asdeps<br/>python 7zip base-devel (root)"]]:::ext
-    DEP --> MR[["vendor/opencore/macrecovery.py<br/>download (as SUDO_USER)"]]:::ext
+    DEP --> IM{"--image PATH?"}:::check
+    IM -- no --> MR[["vendor/opencore/macrecovery.py<br/>download (as SUDO_USER)"]]:::ext
     MR -. "BaseSystem.dmg + .chunklist<br/>from Apple" .-> DMG[("/var/tmp/<br/>t2-bcm-recovery.*/")]:::file
     MR --> V{"chunklist signed by Apple<br/>and every chunk matches?"}:::check
-    V -- no --> E2{{"error: download or<br/>verification failed"}}:::err
+    IM -- yes --> LV["verify_recovery_image()<br/>(as SUDO_USER, read-only)"]:::fn
+    LV -. "reads" .-> LOC[("your BaseSystem.dmg<br/>+ .chunklist")]:::file
+    LV --> V
+    V -- no --> E2{{"error: download or verification<br/>failed, nothing changed"}}:::err
     V -- yes --> X[["7z x: usr/share/firmware<br/>and SystemVersion.plist"]]:::ext
     X -. "reads" .-> DMG
+    X -. "reads" .-> LOC
     X --> RN[["vendor/t2linux/rename_firmware.py<br/>→ firmware.tar"]]:::ext
     RN --> CH{"Wi-Fi firmware for<br/>each of your chips?"}:::check
     CH -- no --> E3{{"error: try another --macos"}}:::err
@@ -289,6 +297,36 @@ flowchart TD
     classDef file  fill:#009E73,stroke:#000,color:#000
     classDef err   fill:#D55E00,stroke:#000,color:#000
 ```
+
+### No network on the Mac: an image from another computer
+
+Without Wi‑Fi firmware, the Mac may have no network at all. Download the image on any
+other computer with Python 3 (Linux, macOS or Windows) and bring it over on a USB
+stick. From a copy of this repo on that computer:
+
+```bash
+python3 vendor/opencore/macrecovery.py -b Mac-827FAC58A8FDFA22 -m 00000000000000000 download
+```
+
+That's the Sonoma image (about 750 MiB). It saves `BaseSystem.dmg` and
+`BaseSystem.chunklist` in a folder named `com.apple.recovery.boot`, and checks them.
+On Windows, run `py -3` instead of `python3`. For Ventura or Monterey, use the board ID
+from `RECOVERY_BOARD` in `t2-bcm-hook`.
+
+Copy that folder to the Mac, then point `--image` at it, or at the `.dmg` inside:
+
+```bash
+sudo ./t2-bcm-hook add --source recovery --image /path/to/com.apple.recovery.boot --with-modules
+```
+
+- **Checked again on the Mac:** before anything is unpacked, the image is verified
+  against the `.chunklist` exactly as after a download. That means the chunklist's
+  RSA signature against Apple's key, and the SHA-256 of every 10 MiB chunk. A
+  changed or truncated image stops `add`, and nothing is changed. Without the
+  `.chunklist` it refuses to run.
+- **Your files are only read:** the image is read in place, as your account, and never
+  moved or deleted.
+- **The version comes from the image,** so `--macos` can't be combined with `--image`.
 
 How it differs from firmware.sh's own `get_from_online`, which does the same job:
 
@@ -340,7 +378,11 @@ image has all five `trinidad` files, so no `--force` is needed. The image's `b3`
 firmware may be a newer build than the one in `arch-mact2`'s package: not compared.
 
 What was tested: the Sonoma image was downloaded, verified, extracted, renamed and
-built into a package by the real `makepkg`, as a normal user. The two `pacman` steps
+built into a package by the real `makepkg`, as a normal user. With `--image`, the
+same image built the same package (128 files, `14.6.1-1`) from both a folder and a
+relative `.dmg` path, and was left unchanged. A changed byte in the image, in the
+chunklist's hashes, or in its signature, and a truncated image, were all rejected.
+So were a missing chunklist and a path without an image. The two `pacman` steps
 were stubbed: nothing was installed, and nothing ran as root. The board-based check was
 tested with stubbed kernel log and ACPI output: board known, one file missing, every
 board file missing, board unknown, two boards, `--all`, `--chip` for other chips, and

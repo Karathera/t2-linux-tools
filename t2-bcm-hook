@@ -5,6 +5,7 @@
 #
 #   t2-bcm-hook add    [--all | --chip N ...] [--with-modules] [--no-rebuild] [--force]
 #                      [--source auto|recovery|submodule|repo] [--macos sonoma|ventura|monterey]
+#                      [--image PATH]
 #   t2-bcm-hook remove [--no-rebuild]
 #   t2-bcm-hook status
 #
@@ -18,7 +19,9 @@
 #              repository that has it; otherwise stops and suggests recovery
 #   recovery   download a macOS Recovery image from Apple, verify it, extract
 #              the firmware and install it as a local package. For Macs with no
-#              macOS left. Needs an internet connection and ~1 GiB in /var/tmp
+#              macOS left. Needs an internet connection and ~1 GiB in /var/tmp.
+#              With --image PATH, uses a BaseSystem.dmg + .chunklist downloaded
+#              elsewhere (PATH is the .dmg or its folder) and needs no network
 #   submodule  build modules/apple-bcm-firmware's PKGBUILD (its download
 #              URLs may be gone)
 #   repo       pacman -S from a configured repository (arch-mact2)
@@ -376,30 +379,72 @@ wifi_fw_prefix() {
     printf 'brcmfmac%s-pcie.apple,%s\n' "$chipstep" "${boards[0]}"
 }
 
+# Check a Recovery image against its chunklist with macrecovery's own
+# verify_image(): the chunklist's RSA signature against Apple's key, then the
+# SHA-256 of every chunk. Runs as user $1. -B: no __pycache__ in vendor/.
+verify_recovery_image() {
+    local user=$1 dmg=$2 cnk=$3
+    sudo -u "$user" -H python3 -I -B -c '
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("macrecovery", sys.argv[1])
+mr = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mr)
+try:
+    mr.verify_image(sys.argv[2], sys.argv[3])
+except AssertionError:
+    # verify_chunklist() asserts on the format and on the RSA signature.
+    print("\nverification failed: the chunklist is malformed or not signed by Apple", file=sys.stderr)
+    sys.exit(1)
+except Exception as e:
+    print(f"\nverification failed: {e}", file=sys.stderr)
+    sys.exit(1)' "$MACRECOVERY" "$dmg" "$cnk"
+}
+
 # Get the firmware from a macOS Recovery image, for Macs whose macOS (and so
-# its copy in /usr/share/firmware) is gone. Everything but pacman -U runs as
-# the user who ran sudo.
+# its copy in /usr/share/firmware) is gone. The image is downloaded from Apple,
+# or with $3 read from a local BaseSystem.dmg (or its folder). Everything but
+# pacman runs as the user who ran sudo, and a local image is only read.
 build_recovery_pkg() {
-    local macos=$1 force=$2; shift 2
+    local macos=$1 force=$2 image=$3; shift 3
     local -a chips=("$@")
-    local user tmp dmg root fw ver c n prefix re
+    local user tmp dmg cnk root fw ver c n prefix re label
     local -a dropped
     [[ -f $MACRECOVERY && -f $RENAME_FW ]] || die "vendor/ files are missing next to this script; re-clone the repository"
     user=$(build_user) || exit 1
-    info "getting $PKG from the macOS $macos Recovery image on Apple's servers (about 750 MiB)"
+
+    if [[ -n $image ]]; then
+        image=$(readlink -f -- "$image")
+        if [[ -d $image ]]; then dmg=$image/BaseSystem.dmg; else dmg=$image; fi
+        [[ -f $dmg ]] || die "no BaseSystem.dmg at $image"
+        cnk=${dmg%.dmg}.chunklist
+        [[ -f $cnk ]] || die "$cnk is missing; it's needed to check the image is Apple's (macrecovery.py saves it next to the .dmg)"
+        sudo -u "$user" test -r "$dmg" -a -r "$cnk" || die "$user can't read $dmg and $cnk"
+        label="local image"
+        info "getting $PKG from $dmg"
+    else
+        label=$macos
+        info "getting $PKG from the macOS $macos Recovery image on Apple's servers (about 750 MiB)"
+    fi
     pacman -S --needed --asdeps python 7zip base-devel || die "could not install python, 7zip and base-devel"
 
     tmp=$(sudo -u "$user" mktemp -d -p "$WORK_PARENT" t2-bcm-recovery.XXXXXX)
     # shellcheck disable=SC2064  # expand $tmp now, it's local
     trap "rm -rf -- '$tmp'" EXIT
 
-    # macrecovery checks the image against a chunklist signed with Apple's
-    # key, so plain HTTP from Apple is fine; it exits non-zero on a mismatch.
-    sudo -u "$user" -H python3 -I "$MACRECOVERY" -b "${RECOVERY_BOARD[$macos]}" \
-            -m 00000000000000000 -o "$tmp/dl" download \
-        || die "downloading or verifying the Recovery image failed; see the output above"
-    dmg=$tmp/dl/BaseSystem.dmg
-    [[ -f $dmg ]] || die "the download finished but $dmg is missing"
+    if [[ -n $image ]]; then
+        info "checking it against Apple's signed chunklist"
+        verify_recovery_image "$user" "$dmg" "$cnk" \
+            || die "the image doesn't match Apple's signed chunklist; nothing was changed"
+        info "the image matches Apple's signed chunklist"
+    else
+        # macrecovery checks the image against a chunklist signed with Apple's
+        # key, so plain HTTP from Apple is fine; it exits non-zero on a mismatch.
+        sudo -u "$user" -H python3 -I -B "$MACRECOVERY" -b "${RECOVERY_BOARD[$macos]}" \
+                -m 00000000000000000 -o "$tmp/dl" download \
+            || die "downloading or verifying the Recovery image failed; see the output above"
+        dmg=$tmp/dl/BaseSystem.dmg
+        [[ -f $dmg ]] || die "the download finished but $dmg is missing"
+    fi
 
     # 7z reads the HFS+ volume inside the DMG directly: no loop device, no
     # mount, no root. The volume's name differs between versions, so find it.
@@ -408,16 +453,17 @@ build_recovery_pkg() {
     sudo -u "$user" 7z x -y -bso0 -bsp0 -o"$tmp/x" "$dmg" \
             "$root/usr/share/firmware" "$root/System/Library/CoreServices/SystemVersion.plist" \
         || die "7z could not extract the firmware from the image"
-    rm -f -- "$dmg"
+    # Free the space early, but only for our own download, never a local image.
+    [[ -n $image ]] || rm -f -- "$dmg"
     fw=$tmp/x/$root/usr/share/firmware
 
-    ver=$(sudo -u "$user" python3 -I -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["ProductVersion"])' \
+    ver=$(sudo -u "$user" python3 -I -B -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["ProductVersion"])' \
             "$tmp/x/$root/System/Library/CoreServices/SystemVersion.plist") \
         && [[ $ver =~ ^[0-9]+(\.[0-9]+)*$ ]] \
         || die "could not read the macOS version from the image"
     info "the image is macOS $ver"
 
-    sudo -u "$user" python3 -I "$RENAME_FW" "$fw" "$tmp/firmware.tar" \
+    sudo -u "$user" python3 -I -B "$RENAME_FW" "$fw" "$tmp/firmware.tar" \
         || die "renaming the firmware failed; see the output above"
 
     for c in "${chips[@]}"; do
@@ -458,7 +504,7 @@ build_recovery_pkg() {
 
     install -d -o "$user" "$tmp/pkg"
     sudo -u "$user" mv "$tmp/firmware.tar" "$tmp/pkg/firmware.tar"
-    recovery_pkgbuild "$ver" "$macos" "$(sha256sum "$tmp/pkg/firmware.tar" | cut -d' ' -f1)" \
+    recovery_pkgbuild "$ver" "$label" "$(sha256sum "$tmp/pkg/firmware.tar" | cut -d' ' -f1)" \
         | sudo -u "$user" tee "$tmp/pkg/PKGBUILD" >/dev/null
     # No --needed: an explicit --source recovery replaces whatever is installed.
     makepkg_install "$user" "$tmp/pkg"
@@ -489,7 +535,7 @@ EOF
 }
 
 cmd_add() {
-    local all=0 modules=0 do_rebuild=1 force=0 source=auto macos=
+    local all=0 modules=0 do_rebuild=1 force=0 source=auto macos= image=
     local -a chips=()
     while (($#)); do
         case $1 in
@@ -505,6 +551,8 @@ cmd_add() {
             --macos) case ${2:-} in monterey|ventura|sonoma) macos=$2 ;;
                          *) die "--macos needs sonoma, ventura or monterey" ;; esac
                      shift ;;
+            --image) [[ -n ${2:-} ]] || die "--image needs a path to BaseSystem.dmg or its folder"
+                     image=$2; shift ;;
             -h|--help) usage ;;
             *) die "unknown option for add: $1" ;;
         esac
@@ -521,6 +569,8 @@ cmd_add() {
     fi
 
     [[ -z $macos || $source == recovery ]] || die "--macos only applies to --source recovery"
+    [[ -z $image || $source == recovery ]] || die "--image only applies to --source recovery"
+    [[ -z $image || -z $macos ]] || die "--macos doesn't apply with --image: the version comes from the image"
 
     if ((all)); then
         chips=()
@@ -535,7 +585,7 @@ cmd_add() {
 
     case $source in
         auto)      pacman -Q "$PKG" &>/dev/null || install_firmware_pkg ;;
-        recovery)  build_recovery_pkg "${macos:-sonoma}" "$force" ${chips[@]+"${chips[@]}"} ;;
+        recovery)  build_recovery_pkg "${macos:-sonoma}" "$force" "$image" ${chips[@]+"${chips[@]}"} ;;
         submodule) fw_src_present || die "$FW_SRC_DIR is not checked out; run 'git submodule update --init'"
                    build_firmware_pkg ;;
         repo)      pacman -S --needed "$PKG" || die "could not install $PKG from the configured repositories" ;;

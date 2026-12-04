@@ -70,7 +70,7 @@ missing, it can get it in three ways:
   it (such as `arch-mact2`). If none does, it stops and suggests `--source recovery`.
 - **From Apple:** `--source recovery` downloads a macOS Recovery image, checks Apple's
   signature, and builds the package on your machine. This works even with macOS
-  deleted. See [No macOS left](docs/t2-bcm-hook.md#no-macos-left-firmware-from-apples-recovery-image).
+  deleted, and `--image` takes an image downloaded on another computer. See [No macOS left](docs/t2-bcm-hook.md#no-macos-left-firmware-from-apples-recovery-image).
 - **From the submodule's PKGBUILD:** only with `--source submodule`. Its downloads
   currently return 404. See
   [Building from the submodule](docs/t2-bcm-hook.md#building-from-the-submodule).
